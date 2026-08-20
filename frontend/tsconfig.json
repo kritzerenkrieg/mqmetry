@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "allowUnreachableCode": true,
+    "exactOptionalPropertyTypes": false,
+    "noUncheckedIndexedAccess": true,
+    "erasableSyntaxOnly": true,
+    "noPropertyAccessFromIndexSignature": false,
+    "noErrorOnUnusedPatterns": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable", "ESNext"]
+  },
+  "include": ["src"]
+}
