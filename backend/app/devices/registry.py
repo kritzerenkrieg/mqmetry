@@ -12,20 +12,23 @@ from sqlalchemy.orm import Session
 
 from app.config.architecture import ArchitectureConfig, DeviceConfig
 from app.database.models import Device, DeviceConfiguration, DeviceState
-from app.events.bus import event_bus
+from app.events.bus import publish_event_sync
 
 logger = logging.getLogger(__name__)
 
 
 class DeviceRegistry:
-    """Manages device records, discovery, and configuration."""
+    """Manages device records and configuration.
+
+    Any MQTT client that sends telemetry is automatically treated as a device.
+    """
 
     def __init__(self, db: Session, architecture: ArchitectureConfig):
         self.db = db
         self.architecture = architecture
 
     def get_or_create(self, client_id: str) -> Device:
-        """Get a device by client_id, creating it if unknown (discovery)."""
+        """Create a device record when a client first appears."""
         device = (
             self.db.query(Device).filter(Device.client_id == client_id).first()
         )
@@ -39,13 +42,8 @@ class DeviceRegistry:
             self.db.commit()
             self.db.refresh(device)
             logger.info("Discovered device %s", client_id)
-            # Fire-and-forget event publish (sync wrapper)
-            import asyncio
-
-            asyncio.get_event_loop().create_task(
-                event_bus.publish(
-                    "device.discovered", {"client_id": client_id}
-                )
+            publish_event_sync(
+                "device.discovered", {"client_id": client_id}
             )
         return device
 
@@ -80,10 +78,8 @@ class DeviceRegistry:
         self.db.commit()
         self.db.refresh(device)
 
-        import asyncio
-
-        asyncio.get_event_loop().create_task(
-            event_bus.publish("device.configured", {"client_id": client_id})
+        publish_event_sync(
+            "device.configured", {"client_id": client_id}
         )
         return device
 

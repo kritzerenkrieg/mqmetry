@@ -12,13 +12,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as api_router
 from app.api.websocket import router as ws_router, setup_event_forwarding
-from app.config.architecture import ArchitectureConfig, load_architecture_config
+from app.config.architecture import ArchitectureConfig
 from app.config.settings import get_settings
-from app.database.session import Base, engine
+from app.database.models import Device, DeviceConfiguration
+from app.database.session import Base, SessionLocal, engine
 from app.devices.registry import DeviceRegistry
 from app.events.bus import event_bus
 from app.integrations.homeassistant.adapter import HomeAssistantAdapter
 from app.mqtt.worker import MQTTWorker
+from app.services.runtime import normalize_device_config
 from app.state.manager import StateManager
 from app.status.engine import StatusEngine
 
@@ -41,6 +43,31 @@ def setup_logging(level: str = "INFO"):
     )
 
 
+def refresh_runtime_architecture() -> ArchitectureConfig:
+    """Load the live runtime architecture from the database.
+
+    The DB-backed config is the canonical source of truth; the in-memory
+    architecture is only a working copy used by MQTT and HA adapters.
+    """
+    db = SessionLocal()
+    try:
+        devices = {}
+        rows = db.query(DeviceConfiguration).all()
+        for row in rows:
+            device = db.query(Device).filter(Device.id == row.device_id).first()
+            if device is None:
+                continue
+            config = normalize_device_config(row.config_json, device.client_id)
+            if config is None:
+                continue
+            devices[device.client_id] = config
+        refreshed = ArchitectureConfig(devices=devices)
+        app_state["architecture"] = refreshed
+        return refreshed
+    finally:
+        db.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan: initialize DB, load config, start background tasks."""
@@ -50,20 +77,14 @@ async def lifespan(app: FastAPI):
     # Create tables
     Base.metadata.create_all(bind=engine)
 
-    # Load architecture configuration
-    try:
-        app_state["architecture"] = load_architecture_config(
-            settings.architecture_config_path
-        )
-        logger.info(
-            "Loaded architecture config with %d devices",
-            len(app_state["architecture"].devices),
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "Architecture config %s not found; using empty config",
-            settings.architecture_config_path,
-        )
+    # The runtime config is stored in Postgres as the source of truth.
+    # Hydrate the in-memory architecture from the database before starting the
+    # live MQTT/HA workers so they can emit the correct state payloads.
+    app_state["architecture"] = refresh_runtime_architecture()
+    logger.info(
+        "Runtime device config loaded from Postgres: %s devices",
+        len(app_state["architecture"].devices),
+    )
 
     # Set up WebSocket event forwarding
     setup_event_forwarding()
@@ -80,7 +101,9 @@ async def lifespan(app: FastAPI):
                 db = SessionLocal()
                 try:
                     registry = DeviceRegistry(db, app_state["architecture"])
+                    app_state["registry"] = registry
                     engine = StatusEngine(db, registry)
+                    app_state["status_engine"] = engine
                     engine._evaluate_all()
                 finally:
                     db.close()
@@ -107,6 +130,8 @@ async def lifespan(app: FastAPI):
                 status_engine=status_engine,
                 registry=registry,
             )
+            app_state["registry"] = registry
+            app_state["status_engine"] = status_engine
             app_state["mqtt_worker"] = worker
             worker.start()
         finally:

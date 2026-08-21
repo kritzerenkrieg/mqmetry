@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.database.models import DeviceState
 from app.devices.registry import DeviceRegistry
-from app.events.bus import event_bus
+from app.events.bus import publish_event_sync
 
 logger = logging.getLogger(__name__)
 
@@ -58,25 +58,18 @@ class StateManager:
         self.db.commit()
         self.db.refresh(state)
 
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        loop.create_task(
-            event_bus.publish(
-                "telemetry.received",
-                {"client_id": client_id, "payload": raw_payload},
-            )
+        publish_event_sync(
+            "telemetry.received",
+            {"client_id": client_id, "payload": raw_payload},
         )
         if changed:
-            loop.create_task(
-                event_bus.publish(
-                    "state.changed",
-                    {
-                        "client_id": client_id,
-                        "values": validated,
-                        "previous": state.previous_values,
-                    },
-                )
+            publish_event_sync(
+                "state.changed",
+                {
+                    "client_id": client_id,
+                    "values": validated,
+                    "previous": state.previous_values,
+                },
             )
 
         return state

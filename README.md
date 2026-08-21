@@ -56,10 +56,6 @@ devices:
           name: "ESP32 Dummy 1"
           manufacturer: "Inovasi"
           model: "ESP32 MQTT Device"
-        entities:
-          value:
-            platform: sensor
-            name: "Value"
 ```
 
 ## Architecture
@@ -158,7 +154,6 @@ npm run dev
 | `DATABASE_URL` | | PostgreSQL connection string |
 | `API_HOST` | `0.0.0.0` | API bind host |
 | `API_PORT` | `8000` | API port |
-| `HA_DISCOVERY_ENABLED` | `true` | Enable HA Discovery |
 | `HA_DISCOVERY_PREFIX` | `homeassistant` | HA Discovery topic prefix |
 | `DEVICE_TOPIC_PREFIX` | `iotdevice` | Device telemetry topic prefix |
 | `DEVICE_STATUS_TIMEOUT` | `60` | Default status timeout (seconds) |
@@ -206,6 +201,30 @@ For a configured `ESP32-DUMMY1/value`, the adapter publishes:
 ```
 homeassistant/sensor/ESP32-DUMMY1/value/config
 ```
+
+### State forwarding flow
+
+1. Device publishes JSON telemetry to `iotdevice/{client_id}`
+2. MQTT Worker receives it, updates state, and emits a `state.updated` event
+3. HA Adapter (subscribed to the event bus) publishes the full JSON payload (retained) to `iotdevice/{client_id}/state`
+4. HA receives the state message and applies the entity's `value_template` (default: `{{ value_json.<field_name> }}`) to extract the value
+
+The state topic (`iotdevice/{client_id}/state`) is a **separate subtopic** from the device telemetry topic (`iotdevice/{client_id}`) to avoid feedback loops — the MQTT Worker only processes the latter.
+
+### HA entity mapping
+
+Per-field HA attributes are configured directly on the telemetry field, not in a separate `entities` block:
+
+| YAML key | Purpose | Default |
+|----------|---------|---------|
+| `entity_type` | HA platform (sensor, binary_sensor, switch, …) | `sensor` |
+| `ha_platform` | Override HA platform | `entity_type` |
+| `ha_name` | Entity name in HA | field `name` |
+| `ha_device_class` | e.g. temperature, humidity, battery | — |
+| `ha_state_class` | e.g. measurement, total | — |
+| `ha_unit` | Unit shown in HA | field `unit` |
+| `ha_icon` | e.g. `mdi:thermometer` | — |
+| `ha_value_template` | Jinja2 template to extract value | `{{ value_json.<field_name> }}` |
 
 ## Tests
 

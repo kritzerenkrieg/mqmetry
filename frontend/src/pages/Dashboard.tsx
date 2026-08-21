@@ -2,10 +2,16 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { DeviceSummary, IntegrationStatus } from "../api";
 
+function formatEventDate(value?: string | null) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+}
+
 export function Dashboard() {
   const [devices, setDevices] = useState<DeviceSummary[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationStatus[]>([]);
-  const [events, setEvents] = useState<{ type: string; payload: Record<string, unknown>; created_at: string }[]>([]);
+  const [events, setEvents] = useState<{ type: string; payload: Record<string, unknown>; created_at?: string | null }[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
 
   useEffect(() => {
@@ -96,7 +102,7 @@ export function Dashboard() {
           <tbody>
             {events.map((e, i) => (
               <tr key={i}>
-                <td>{new Date(e.created_at).toLocaleString()}</td>
+                <td>{formatEventDate(e.created_at)}</td>
                 <td>{e.type}</td>
                 <td>{JSON.stringify(e.payload)}</td>
               </tr>

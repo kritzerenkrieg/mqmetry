@@ -39,6 +39,12 @@ const CONFIG_TEMPLATE = `{
   }
 }`;
 
+function formatEventDate(value?: string | null) {
+  if (!value) return "—";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "—" : date.toLocaleString();
+}
+
 export function DeviceDetail() {
   const { clientId = "" } = useParams();
   const [device, setDevice] = useState<DeviceDetailType | null>(null);
@@ -50,7 +56,7 @@ export function DeviceDetail() {
   const [configText, setConfigText] = useState("");
   const [saveMsg, setSaveMsg] = useState("");
 
-  useEffect(() => {
+  const refreshDevice = () => {
     api.getDevice(clientId).then(setDevice).catch(console.error);
     api.getDeviceState(clientId).then(setState).catch(console.error);
     api.getDeviceEvents(clientId).then(setEvents).catch(console.error);
@@ -63,6 +69,30 @@ export function DeviceDetail() {
         setConfig(null);
         setConfigSource(null);
       });
+  };
+
+  useEffect(() => {
+    refreshDevice();
+
+    const protocol = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${protocol}://${window.location.host}/ws/events`);
+
+    ws.onmessage = (msg) => {
+      try {
+        const data = JSON.parse(msg.data);
+        const eventClientId = data.payload?.client_id;
+        if (
+          (data.type === "state.updated" || data.type === "device.online" || data.type === "device.offline")
+          && eventClientId === clientId
+        ) {
+          refreshDevice();
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    return () => ws.close();
   }, [clientId]);
 
   const startEdit = () => {
@@ -171,7 +201,7 @@ export function DeviceDetail() {
           <tbody>
             {events.map((e, i) => (
               <tr key={i}>
-                <td>{new Date(e.created_at).toLocaleString()}</td>
+                <td>{formatEventDate(e.created_at)}</td>
                 <td>{e.event_type}</td>
                 <td>{JSON.stringify(e.payload)}</td>
               </tr>

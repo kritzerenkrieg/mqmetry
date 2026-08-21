@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from app.config.architecture import ArchitectureConfig
 from app.config.settings import Settings
 from app.devices.registry import DeviceRegistry
-from app.events.bus import event_bus
+from app.events.bus import event_bus, publish_event_sync
 from app.state.manager import StateManager
 from app.status.engine import StatusEngine
 
@@ -87,6 +87,9 @@ class MQTTWorker:
             logger.debug("Ignoring non-device topic %s", topic)
             return
 
+        # Any MQTT client publishing to the device topic is automatically a
+        # valid/discoverable device. We do not gate device creation or
+        # telemetry acceptance on a discovery toggle.
         try:
             payload_str = msg.payload.decode("utf-8")
         except UnicodeDecodeError:
@@ -116,9 +119,8 @@ class MQTTWorker:
         # Look up architecture configuration (optional enrichment)
         config = self.architecture.devices.get(client_id)
 
-        # Dynamic ingestion: accept any JSON object payload as-is.
-        # Config is used only for enrichment (status, HA), never to reject
-        # telemetry. Devices may publish arbitrary fields.
+        # Dynamic ingestion: accept any JSON object payload as-is when the
+        # device is explicitly configured or auto-discovery is enabled.
         validated = payload
 
         # Update state
@@ -138,12 +140,7 @@ class MQTTWorker:
 
     def _publish_event(self, event_type: str, payload: Dict[str, Any]):
         """Publish an event to the bus (fire-and-forget)."""
-        loop = self._loop or asyncio.get_event_loop()
-        try:
-            loop.create_task(event_bus.publish(event_type, payload))
-        except RuntimeError:
-            # No running loop; run in a new one
-            asyncio.run(event_bus.publish(event_type, payload))
+        publish_event_sync(event_type, payload)
 
     def start(self) -> None:
         """Start the MQTT worker (blocking)."""

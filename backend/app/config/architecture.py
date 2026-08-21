@@ -1,8 +1,8 @@
-"""Architecture configuration models and loader.
+"""Device configuration models.
 
-Central architecture/configuration defines device definitions, telemetry
-schemas, field types, status rules, and HA integration mappings.
-Runtime telemetry never silently rewrites this configuration.
+These are the configuration objects used to describe device telemetry,
+status rules, and integration mappings. Runtime state is sourced from the
+Postgres-backed device configuration, not a YAML file.
 """
 from __future__ import annotations
 

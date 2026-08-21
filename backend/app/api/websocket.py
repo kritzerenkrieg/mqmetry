@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime, timezone
 from typing import List
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -51,7 +52,10 @@ async def websocket_events(websocket: WebSocket):
 
 async def event_forwarder(event_type: str, payload: dict):
     """Forward internal events to all WebSocket clients."""
-    await manager.broadcast({"type": event_type, "payload": payload})
+    message = dict(payload or {})
+    if not message.get("created_at"):
+        message["created_at"] = datetime.now(timezone.utc).isoformat()
+    await manager.broadcast({"type": event_type, "payload": payload, "created_at": message["created_at"]})
 
 
 def setup_event_forwarding():

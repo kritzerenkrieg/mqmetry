@@ -42,19 +42,12 @@ class Settings(BaseSettings):
     device_status_timeout: int = Field(default=60, alias="DEVICE_STATUS_TIMEOUT")
 
     # Home Assistant
-    ha_discovery_enabled: bool = Field(default=True, alias="HA_DISCOVERY_ENABLED")
+    # Discovery always runs; configured devices publish MQTT Discovery so
+    # Home Assistant auto-creates their entities.
     ha_discovery_prefix: str = Field(default="homeassistant", alias="HA_DISCOVERY_PREFIX")
 
     # Logging
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
-
-    # Architecture configuration file path
-    architecture_config_path: str = Field(
-        default="architecture.yaml", alias="ARCHITECTURE_CONFIG_PATH"
-    )
-
-    # Auto-discovery of unknown devices
-    auto_discovery_enabled: bool = Field(default=True, alias="AUTO_DISCOVERY_ENABLED")
 
     # Telemetry retention (hours, 0 = disabled)
     telemetry_retention_hours: int = Field(default=0, alias="TELEMETRY_RETENTION_HOURS")

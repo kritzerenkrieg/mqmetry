@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.config.architecture import StatusConfig, StatusMethod
 from app.database.models import Device, DeviceState
 from app.devices.registry import DeviceRegistry
-from app.events.bus import event_bus
+from app.events.bus import publish_event_sync
 
 logger = logging.getLogger(__name__)
 
@@ -76,13 +76,9 @@ class StatusEngine:
         if state.online != online:
             state.online = online
             self.db.commit()
-            import asyncio
-
-            asyncio.get_event_loop().create_task(
-                event_bus.publish(
-                    "device.online" if online else "device.offline",
-                    {"client_id": device.client_id},
-                )
+            publish_event_sync(
+                "device.online" if online else "device.offline",
+                {"client_id": device.client_id},
             )
             logger.info(
                 "Device %s is now %s", device.client_id, "ONLINE" if online else "OFFLINE"
@@ -94,10 +90,8 @@ class StatusEngine:
         if not state.online:
             state.online = True
             self.db.commit()
-            import asyncio
-
-            asyncio.get_event_loop().create_task(
-                event_bus.publish("device.online", {"client_id": client_id})
+            publish_event_sync(
+                "device.online", {"client_id": client_id}
             )
 
     def mark_offline(self, client_id: str) -> None:
@@ -106,8 +100,6 @@ class StatusEngine:
         if state.online:
             state.online = False
             self.db.commit()
-            import asyncio
-
-            asyncio.get_event_loop().create_task(
-                event_bus.publish("device.offline", {"client_id": client_id})
+            publish_event_sync(
+                "device.offline", {"client_id": client_id}
             )

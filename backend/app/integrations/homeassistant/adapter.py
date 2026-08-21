@@ -3,6 +3,11 @@
 HA is an output adapter, never the internal device model or registry.
 The adapter reads architecture configuration and generates MQTT Discovery.
 Devices never publish homeassistant/... topics.
+
+The adapter also forwards validated telemetry state to HA by publishing
+JSON payloads to the per-device state topic.  HA entities use the
+``value_template`` (defaulting to ``{{ value_json.<field_name> }}``) to
+extract individual field values from that JSON.
 """
 from __future__ import annotations
 
@@ -20,7 +25,7 @@ from app.config.architecture import (
     HomeAssistantIntegrationConfig,
 )
 from app.config.settings import Settings
-from app.events.bus import event_bus
+from app.events.bus import event_bus, publish_event_sync
 
 logger = logging.getLogger(__name__)
 
@@ -35,9 +40,6 @@ class HomeAssistantAdapter:
         self._connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
-    def _ha_enabled(self) -> bool:
-        return self.settings.ha_discovery_enabled
-
     def _ha_config_for_device(self, client_id: str) -> Optional[HomeAssistantIntegrationConfig]:
         device_config = self.architecture.devices.get(client_id)
         if device_config is None:
@@ -47,14 +49,31 @@ class HomeAssistantAdapter:
             return None
         return ha
 
-    def _state_topic(self, client_id: str, field_name: str) -> str:
-        return f"{self.settings.device_topic_prefix}/{client_id}"
+    def _state_forwarding_enabled(self) -> bool:
+        """JSON state forwarding is independent from discovery.
 
-    def _availability_topic(self, client_id: str) -> str:
-        return f"{self.settings.device_topic_prefix}/{client_id}/availability"
+        Discovery is optional; HA receives state on the device state topic even
+        when no discovery payload is published for the device.
+        """
+        return self.client is not None and self._connected
+
+    def _state_topic(self, client_id: str, field_name: str, platform: Optional[str] = None) -> str:
+        """Use an HA-standard entity topic, aligned with MQTT Discovery.
+
+        The entity state is published under the same Home Assistant discovery
+        namespace as the config topic so HA can resolve it without relying on a
+        custom device-only topic.
+        """
+        entity_platform = platform or "sensor"
+        return (
+            f"{self.settings.ha_discovery_prefix}/{entity_platform}/"
+            f"{client_id}/{field_name}/state"
+        )
+
+    
 
     def _unique_id(self, client_id: str, field_name: str) -> str:
-        return f"iot_{client_id}_{field_name}"
+        return f"{client_id}_{field_name}".lower().replace("-", "_")
 
     def _discovery_topic(self, platform: str, client_id: str, field_name: str) -> str:
         return f"{self.settings.ha_discovery_prefix}/{platform}/{client_id}/{field_name}/config"
@@ -71,21 +90,26 @@ class HomeAssistantAdapter:
         device = ha_config.device
 
         payload: Dict[str, Any] = {
-            "name": field_config.ha_name or field_config.name,
+            "name": field_config.ha_name,
             "unique_id": self._unique_id(client_id, field_name),
-            "state_topic": self._state_topic(client_id, field_name),
+            "state_topic": self._state_topic(client_id, field_name, platform),
             "device": {
-                "identifiers": device.identifiers or [f"iot_{client_id}"],
-                "name": device.name or ha_config.device.name or client_id,
+                "identifiers": device.identifiers or [client_id],
+                "name": device.name or client_id,
                 "manufacturer": device.manufacturer,
                 "model": device.model,
             },
         }
 
+        if device.sw_version:
+            payload["device"]["sw_version"] = device.sw_version
+
         if field_config.ha_device_class:
             payload["device_class"] = field_config.ha_device_class
         if field_config.ha_state_class:
             payload["state_class"] = field_config.ha_state_class
+        elif field_config.type.value in ("integer", "float"):
+            payload["state_class"] = "measurement"
         if field_config.ha_unit or field_config.unit:
             payload["unit_of_measurement"] = field_config.ha_unit or field_config.unit
         if field_config.ha_icon:
@@ -97,20 +121,20 @@ class HomeAssistantAdapter:
         )
         payload["value_template"] = value_template
 
-        # Availability
+        # Availability (use per-entity availability topic so each entity can
+        # show its own online/offline state under the HA discovery namespace)
         status_config = self.architecture.devices[client_id].status
         if status_config.enabled:
-            payload["availability_topic"] = self._availability_topic(client_id)
+            payload["availability_topic"] = (
+                f"{self.settings.ha_discovery_prefix}/{platform}/{client_id}/{field_name}/availability"
+            )
             payload["payload_available"] = "online"
             payload["payload_not_available"] = "offline"
 
         return payload
 
-    def publish_discovery(self, client_id: str) -> None:
-        """Publish HA Discovery config for all configured entities of a device."""
-        if not self._ha_enabled() or self.client is None or not self._connected:
-            return
-
+    def _publish_discovery_payloads(self, client_id: str) -> None:
+        """Publish HA Discovery config for all entities of a device."""
         ha_config = self._ha_config_for_device(client_id)
         if ha_config is None:
             return
@@ -126,51 +150,149 @@ class HomeAssistantAdapter:
             self.client.publish(topic, json.dumps(payload), retain=True)
             logger.info("Published HA discovery for %s/%s", client_id, field_name)
 
+    def publish_discovery(self, client_id: str) -> None:
+        """Publish HA Discovery config for a device.
+
+        Discovery always runs for devices with the HA integration enabled;
+        there is no global discovery toggle.
+        """
+        if self.client is None or not self._connected:
+            return
+        self._publish_discovery_payloads(client_id)
+
+    def publish_state(self, client_id: str, values: Dict[str, Any]) -> None:
+        """Publish the current telemetry payload as HA state.
+
+        The full JSON object is published to the device's ``state_topic`` so
+        that every configured HA entity can extract its value via the
+        ``value_template`` defined in the discovery payload.
+        """
+        if not self._state_forwarding_enabled():
+            return
+
+        if not values:
+            return
+
+        # Check that the device has HA integration configured.
+        if self._ha_config_for_device(client_id) is None:
+            return
+
+        normalized = dict(values)
+        device_config = self.architecture.devices.get(client_id)
+        if device_config is not None:
+            for field_name in device_config.telemetry:
+                for key, value in list(normalized.items()):
+                    if key.lower() == field_name.lower() and key != field_name:
+                        normalized[field_name] = value
+                        normalized.pop(key, None)
+                        break
+
+        device_config = self.architecture.devices.get(client_id)
+        if device_config is None:
+            return
+
+        published_topics = []
+        for field_name, field_config in device_config.telemetry.items():
+            platform = field_config.ha_platform or field_config.entity_type.value
+            topic = self._state_topic(client_id, field_name, platform)
+            published_topics.append((topic, json.dumps(normalized)))
+
+        try:
+            for topic, payload in published_topics:
+                self.client.publish(topic, payload, retain=True)
+                logger.info("Published HA state for %s on %s: %s", client_id, topic, normalized)
+        except Exception:
+            logger.exception("Failed to publish HA state for %s", client_id)
+
     def publish_availability(self, client_id: str, online: bool) -> None:
-        """Publish device availability to HA."""
-        if not self._ha_enabled() or self.client is None or not self._connected:
+        """Publish device availability to HA.
+
+        Availability is a runtime signal and should not depend on discovery.
+        """
+        if not self._state_forwarding_enabled():
             return
 
         device_config = self.architecture.devices.get(client_id)
         if device_config is None or not device_config.status.enabled:
             return
 
-        topic = self._availability_topic(client_id)
-        self.client.publish(topic, "online" if online else "offline", retain=True)
+        # Publish availability per configured telemetry entity so HA entities
+        # using per-entity availability_topic receive the update.
+        device_config = self.architecture.devices.get(client_id)
+        if device_config is None:
+            return
+
+        for field_name, field_config in device_config.telemetry.items():
+            platform = field_config.ha_platform or field_config.entity_type.value
+            topic = f"{self.settings.ha_discovery_prefix}/{platform}/{client_id}/{field_name}/availability"
+            self.client.publish(topic, "online" if online else "offline", retain=True)
+
+    async def _on_state_updated(self, event_type: str, payload: Dict[str, Any]) -> None:
+        """Event handler: forward telemetry state to HA."""
+        client_id = payload.get("client_id")
+        if not client_id:
+            return
+        values = payload.get("values") or payload.get("raw") or payload.get("payload")
+        if not values:
+            return
+        self.publish_state(client_id, values)
+
+    async def _on_device_online(self, event_type: str, payload: Dict[str, Any]) -> None:
+        """Event handler: publish availability when a device comes online."""
+        client_id = payload.get("client_id")
+        if not client_id:
+            return
+        self.publish_availability(client_id, True)
+
+    async def _on_device_offline(self, event_type: str, payload: Dict[str, Any]) -> None:
+        """Event handler: publish availability when a device goes offline."""
+        client_id = payload.get("client_id")
+        if not client_id:
+            return
+        self.publish_availability(client_id, False)
 
     def on_connect(self, client, userdata, flags, rc):
         if rc == 0:
             self._connected = True
             logger.info("HA adapter MQTT connected")
-            self._publish_event("integration.connected", {"name": "home_assistant"})
+            publish_event_sync("integration.connected", {"name": "home_assistant"})
             # Publish discovery for all configured devices
             for client_id in self.architecture.devices:
                 self.publish_discovery(client_id)
+                # Publish current availability
+                device_config = self.architecture.devices[client_id]
+                if device_config.status.enabled:
+                    # Will be overwritten by real state events once telemetry flows
+                    self.publish_availability(client_id, True)
         else:
             self._connected = False
             logger.error("HA adapter MQTT connection failed rc=%s", rc)
-            self._publish_event("integration.disconnected", {"name": "homeassistant", "rc": rc})
+            publish_event_sync("integration.disconnected", {"name": "homeassistant", "rc": rc})
 
     def on_disconnect(self, client, userdata, rc):
         self._connected = False
         logger.warning("HA adapter MQTT disconnected rc=%s", rc)
-        self._publish_event("integration.disconnected", {"name": "homeassistant", "rc": rc})
+        publish_event_sync("integration.disconnected", {"name": "homeassistant", "rc": rc})
 
-    def _publish_event(self, event_type: str, payload: Dict[str, Any]):
-        loop = self._loop or asyncio.get_event_loop()
-        try:
-            loop.create_task(event_bus.publish(event_type, payload))
-        except RuntimeError:
-            asyncio.run(event_bus.publish(event_type, payload))
+    def _subscribe_events(self) -> None:
+        """Subscribe the HA adapter to internal state/availability events."""
+        event_bus.subscribe("state.updated", self._on_state_updated)
+        event_bus.subscribe("device.online", self._on_device_online)
+        event_bus.subscribe("device.offline", self._on_device_offline)
 
     def start(self) -> None:
-        """Start the HA adapter (blocking)."""
-        if not self._ha_enabled():
-            logger.info("HA Discovery disabled, adapter not started")
-            return
+        """Start the HA adapter (blocking).
 
+        Discovery always runs for configured devices. State forwarding runs
+        independently and publishes retained JSON state for external HA
+        consumers.
+        """
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+
+        # Subscribe to events *before* entering the MQTT loop so state
+        # updates that arrive during or after connection are forwarded.
+        self._subscribe_events()
 
         client = mqtt.Client(
             client_id="iot-management-ha",

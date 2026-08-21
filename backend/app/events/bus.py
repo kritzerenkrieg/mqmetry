@@ -57,5 +57,24 @@ class EventBus:
         return self._history[-limit:]
 
 
+def publish_event_sync(event_type: str, payload: Dict[str, Any]) -> None:
+    """Publish an event from a synchronous (blocking) context.
+
+    In async contexts a running event loop exists, so the coroutine is
+    scheduled as a fire-and-forget task.  In blocking threads (e.g. the
+    MQTT worker's ``client.loop_forever()`` call) there is no running
+    loop, so the coroutine is executed to completion via ``asyncio.run()``.
+    Without this, tasks created with ``loop.create_task()`` are scheduled
+    on a loop that never starts and the handler never fires.
+    """
+    try:
+        asyncio.get_running_loop()
+        # We are inside an asyncio task — schedule fire-and-forget.
+        asyncio.create_task(event_bus.publish(event_type, payload))
+    except RuntimeError:
+        # No running loop (blocking thread) — execute synchronously.
+        asyncio.run(event_bus.publish(event_type, payload))
+
+
 # Global event bus instance
 event_bus = EventBus()
