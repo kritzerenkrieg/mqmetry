@@ -20,16 +20,6 @@ class FieldType(str, Enum):
     BOOLEAN = "boolean"
 
 
-class EntityType(str, Enum):
-    SENSOR = "sensor"
-    BINARY_SENSOR = "binary_sensor"
-    SWITCH = "switch"
-    NUMBER = "number"
-    TEXT = "text"
-    BUTTON = "button"
-    SELECT = "select"
-
-
 class StatusMethod(str, Enum):
     MQTT_ACTIVITY = "mqtt_activity"
     MQTT_LWT = "mqtt_lwt"
@@ -39,23 +29,19 @@ class StatusMethod(str, Enum):
 
 
 class FieldConfig(BaseModel):
-    """Configuration for a single telemetry field."""
+    """Configuration for a single telemetry field.
+
+    Describes the telemetry data the device publishes. This is purely a
+    telemetry-modeling concern and carries no integration-specific mapping:
+    integrations (e.g. Home Assistant) forward the field's JSON value as-is.
+    """
 
     type: FieldType
-    entity_type: EntityType = EntityType.SENSOR
     name: str
     unit: Optional[str] = None
     required: bool = False
     min: Optional[float] = None
     max: Optional[float] = None
-    # HA-specific entity mapping
-    ha_platform: Optional[str] = None
-    ha_name: Optional[str] = None
-    ha_value_template: Optional[str] = None
-    ha_device_class: Optional[str] = None
-    ha_state_class: Optional[str] = None
-    ha_unit: Optional[str] = None
-    ha_icon: Optional[str] = None
 
 
 class StatusConfig(BaseModel):
@@ -70,21 +56,23 @@ class StatusConfig(BaseModel):
 
 
 class HomeAssistantDeviceConfig(BaseModel):
-    """HA device metadata."""
+    """HA device metadata (identity shown in Home Assistant)."""
 
     name: Optional[str] = None
     manufacturer: Optional[str] = None
     model: Optional[str] = None
-    sw_version: Optional[str] = None
-    identifiers: Optional[list[str]] = None
 
 
 class HomeAssistantIntegrationConfig(BaseModel):
-    """HA integration configuration for a device."""
+    """HA integration configuration for a device.
+
+    Kept intentionally minimal: the adapter forwards every telemetry field
+    as a generic sensor entity. There is no per-field entity mapping, type,
+    or class here — that belongs to telemetry and would only cause confusion.
+    """
 
     enabled: bool = True
     device: HomeAssistantDeviceConfig = HomeAssistantDeviceConfig()
-    entities: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
 
 class IntegrationsConfig(BaseModel):

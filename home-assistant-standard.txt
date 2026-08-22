@@ -1,15 +1,15 @@
-'homeassistant/sensor/ESP32-DUMMY1/value/config'
-'{"name":"ESP32-DUMMY1 value",
-    "unique_id":"esp32_dummy1_value",
-    "state_topic":"homeassistant/sensor/ESP32-DUMMY1/value/state",
-    "availability_topic":"homeassistant/sensor/ESP32-DUMMY1/value/availability",
+'homeassistant/sensor/{mqtt client id}/value/config'
+'{"name":"{mqtt client id}",
+    "unique_id":"{mqtt client id}",
+    "state_topic":"homeassistant/sensor/{mqtt client id}/value/state",
+    "availability_topic":"homeassistant/sensor/{mqtt client id}/value/availability",
     "payload_available":"online",
     "payload_not_available":"offline",
     "value_template":"{{ value_json.value }}",
     "state_class":"measurement",
     "device":
-        {"identifiers":["ESP32-DUMMY1"],
-        "name":"ESP32-DUMMY1",
-        "manufacturer":"ESP32",
-        "model":"Dummy"}
+        {"identifiers":["{mqtt client id}"],
+        "name":"{mqtt client id}",
+        "manufacturer":"Inovasi",
+        "model":""}
     }'

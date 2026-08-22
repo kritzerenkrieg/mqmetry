@@ -8,7 +8,6 @@ const CONFIG_TEMPLATE = `{
   "telemetry": {
     "value": {
       "type": "integer",
-      "entity_type": "sensor",
       "name": "Value",
       "unit": null,
       "required": true,
@@ -28,12 +27,6 @@ const CONFIG_TEMPLATE = `{
         "name": "My Device",
         "manufacturer": "My Manufacturer",
         "model": "My Model"
-      },
-      "entities": {
-        "value": {
-          "platform": "sensor",
-          "name": "Value"
-        }
       }
     }
   }

@@ -39,7 +39,6 @@ devices:
     telemetry:
       value:
         type: integer
-        entity_type: sensor
         name: "Value"
         unit: null
         required: true
@@ -206,25 +205,34 @@ homeassistant/sensor/ESP32-DUMMY1/value/config
 
 1. Device publishes JSON telemetry to `iotdevice/{client_id}`
 2. MQTT Worker receives it, updates state, and emits a `state.updated` event
-3. HA Adapter (subscribed to the event bus) publishes the full JSON payload (retained) to `iotdevice/{client_id}/state`
-4. HA receives the state message and applies the entity's `value_template` (default: `{{ value_json.<field_name> }}`) to extract the value
+3. HA Adapter (subscribed to the event bus) publishes the full JSON payload (retained) to each entity's state topic
+4. HA applies each entity's `value_template` (`{{ value_json.<field_name> }}`) to extract its value from the JSON
 
-The state topic (`iotdevice/{client_id}/state`) is a **separate subtopic** from the device telemetry topic (`iotdevice/{client_id}`) to avoid feedback loops — the MQTT Worker only processes the latter.
+The state topic is the per-entity HA state topic under the discovery namespace —
+`homeassistant/sensor/{client_id}/{field}/state` — which is separate from the device
+telemetry topic (`iotdevice/{client_id}`), avoiding feedback loops since the MQTT
+Worker only processes the latter.
 
-### HA entity mapping
+### Telemetry is forwarded as-is
 
-Per-field HA attributes are configured directly on the telemetry field, not in a separate `entities` block:
+The HA integration is kept intentionally minimal and does **not** reinterpret device
+telemetry. What the device publishes is what HA sees.
 
-| YAML key | Purpose | Default |
-|----------|---------|---------|
-| `entity_type` | HA platform (sensor, binary_sensor, switch, …) | `sensor` |
-| `ha_platform` | Override HA platform | `entity_type` |
-| `ha_name` | Entity name in HA | field `name` |
-| `ha_device_class` | e.g. temperature, humidity, battery | — |
-| `ha_state_class` | e.g. measurement, total | — |
-| `ha_unit` | Unit shown in HA | field `unit` |
-| `ha_icon` | e.g. `mdi:thermometer` | — |
-| `ha_value_template` | Jinja2 template to extract value | `{{ value_json.<field_name> }}` |
+- Every configured telemetry field becomes a generic `sensor` entity.
+- The entity's `value` is read from the device's JSON payload via
+  `{{ value_json.<field_name> }}`.
+- There is **no** per-field platform, type, device-class, state-class, or unit mapping
+  in the HA configuration — the platform does not guess whether a field is a
+  temperature, humidity, battery, etc.
+
+The HA config for a device only controls:
+
+| Key | Purpose |
+|-----|---------|
+| `enabled` | Whether this device is published to Home Assistant |
+| `device.name` | Device name shown in HA (defaults to client_id) |
+| `device.manufacturer` | Device manufacturer shown in HA |
+| `device.model` | Device model shown in HA |
 
 ## Tests
 

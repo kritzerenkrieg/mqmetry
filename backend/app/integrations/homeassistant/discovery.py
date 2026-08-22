@@ -59,10 +59,9 @@ class HomeAssistantDiscoveryService:
             return
 
         payloads = []
-        for field_name, field_config in device_conf.telemetry.items():
-            platform = field_config.ha_platform or field_config.entity_type.value
-            topic = adapter._discovery_topic(platform, client_id, field_name)
-            payload = adapter._build_discovery_payload(client_id, field_name, field_config, ha_cfg)
+        for field_name in device_conf.telemetry:
+            topic = adapter._discovery_topic(client_id, field_name)
+            payload = adapter._build_discovery_payload(client_id, field_name, ha_cfg)
             payloads.append((topic, json.dumps(payload)))
 
         if not payloads:
