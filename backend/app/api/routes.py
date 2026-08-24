@@ -16,12 +16,12 @@ from app.database.models import (
     Integration,
 )
 from app.database.session import get_db
-from app.events.bus import event_bus
+from app.events.bus import event_bus, publish_event_sync
 from app.services.runtime import RuntimeConfigService, normalize_device_config
 
 router = APIRouter(prefix="/api")
 
-# --- Schemas ---------------------------------------------------------------
+# --- Schemas ---
 
 
 class DeviceSummary(BaseModel):
@@ -65,7 +65,7 @@ class IntegrationStatus(BaseModel):
     connected: bool = False
 
 
-# --- Helpers ---------------------------------------------------------------
+# --- Helpers ---
 
 
 def get_runtime_service() -> RuntimeConfigService:
@@ -85,7 +85,15 @@ def _device_display_name(device: Device, config_json: Optional[dict]) -> str:
     return device.name
 
 
-# --- Devices ---------------------------------------------------------------
+def _get_config(db: Session, device_id: int) -> Optional[DeviceConfiguration]:
+    return db.query(DeviceConfiguration).filter(DeviceConfiguration.device_id == device_id).first()
+
+
+def _get_state(db: Session, device_id: int) -> Optional[DeviceState]:
+    return db.query(DeviceState).filter(DeviceState.device_id == device_id).first()
+
+
+# --- Devices ---
 
 
 @router.get("/devices", response_model=List[DeviceSummary])
@@ -93,14 +101,8 @@ def list_devices(db: Session = Depends(get_db)):
     devices = db.query(Device).order_by(Device.client_id).all()
     result = []
     for device in devices:
-        state = (
-            db.query(DeviceState).filter(DeviceState.device_id == device.id).first()
-        )
-        config = (
-            db.query(DeviceConfiguration)
-            .filter(DeviceConfiguration.device_id == device.id)
-            .first()
-        )
+        state = _get_state(db, device.id)
+        config = _get_config(db, device.id)
         result.append(
             DeviceSummary(
                 client_id=device.client_id,
@@ -117,12 +119,8 @@ def list_devices(db: Session = Depends(get_db)):
 @router.get("/devices/{client_id}", response_model=DeviceDetail)
 def get_device(client_id: str, db: Session = Depends(get_db)):
     device = _get_device_or_404(db, client_id)
-    config = (
-        db.query(DeviceConfiguration).filter(DeviceConfiguration.device_id == device.id).first()
-    )
-    state = (
-        db.query(DeviceState).filter(DeviceState.device_id == device.id).first()
-    )
+    config = _get_config(db, device.id)
+    state = _get_state(db, device.id)
     config_json = config.config_json if config else None
 
     return DeviceDetail(
@@ -143,9 +141,7 @@ def get_device(client_id: str, db: Session = Depends(get_db)):
 @router.get("/devices/{client_id}/configuration")
 def get_device_configuration(client_id: str, db: Session = Depends(get_db)):
     device = _get_device_or_404(db, client_id)
-    config = (
-        db.query(DeviceConfiguration).filter(DeviceConfiguration.device_id == device.id).first()
-    )
+    config = _get_config(db, device.id)
     if config is not None:
         return {"source": "database", "config": config.config_json}
     raise HTTPException(status_code=404, detail="Device not configured")
@@ -169,9 +165,7 @@ def put_device_configuration(
     if normalized is None:
         raise HTTPException(status_code=400, detail="Invalid device configuration")
 
-    existing = (
-        db.query(DeviceConfiguration).filter(DeviceConfiguration.device_id == device.id).first()
-    )
+    existing = _get_config(db, device.id)
     if existing:
         existing.config_json = normalized.model_dump()
     else:
@@ -181,7 +175,8 @@ def put_device_configuration(
     db.commit()
     db.refresh(device)
 
-    # Best-effort propagation to the live runtime; config is already persisted.
+    publish_event_sync("device.configured", {"client_id": client_id, "source": "database"})
+
     try:
         runtime.apply_device_config(client_id, normalized.model_dump())
     except Exception:
@@ -193,9 +188,7 @@ def put_device_configuration(
 @router.get("/devices/{client_id}/state", response_model=DeviceStateResponse)
 def get_device_state(client_id: str, db: Session = Depends(get_db)):
     device = _get_device_or_404(db, client_id)
-    state = (
-        db.query(DeviceState).filter(DeviceState.device_id == device.id).first()
-    )
+    state = _get_state(db, device.id)
     if state is None:
         return DeviceStateResponse(
             client_id=client_id,
@@ -238,7 +231,7 @@ def get_device_events(
     ]
 
 
-# --- Integrations ------------------------------------------------------------
+# --- Integrations ---
 
 
 @router.get("/integrations", response_model=List[IntegrationStatus])
@@ -268,7 +261,7 @@ def get_home_assistant_status(db: Session = Depends(get_db)):
     }
 
 
-# --- Events ------------------------------------------------------------------
+# --- Events ---
 
 
 @router.get("/events")

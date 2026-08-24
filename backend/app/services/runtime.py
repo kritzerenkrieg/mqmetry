@@ -17,11 +17,9 @@ def get_app_state():
     return app_state
 
 
-def normalize_device_config(payload: object, client_id: Optional[str] = None) -> Optional[DeviceConfig]:
-    """Accept a direct device config or a legacy architecture-wrapped payload."""
+def _unwrap_payload(payload: object, client_id: Optional[str] = None) -> Optional[dict]:
     if not isinstance(payload, dict):
         return None
-
     candidate = payload
     if "devices" in payload and isinstance(payload["devices"], dict):
         devices = payload["devices"]
@@ -29,13 +27,17 @@ def normalize_device_config(payload: object, client_id: Optional[str] = None) ->
             candidate = devices[client_id]
         elif devices:
             candidate = next(iter(devices.values()))
-
     if not isinstance(candidate, dict):
         return None
-
     if "telemetry" not in candidate and "name" not in candidate:
         return None
+    return candidate
 
+
+def normalize_device_config(payload: object, client_id: Optional[str] = None) -> Optional[DeviceConfig]:
+    candidate = _unwrap_payload(payload, client_id)
+    if candidate is None:
+        return None
     try:
         return DeviceConfig.model_validate(candidate)
     except Exception:
@@ -44,8 +46,6 @@ def normalize_device_config(payload: object, client_id: Optional[str] = None) ->
 
 
 class RuntimeConfigService:
-    """Applies device config changes to the live in-memory runtime."""
-
     def __init__(self, settings: Settings):
         self.settings = settings
         self.discovery = HomeAssistantDiscoveryService(settings)

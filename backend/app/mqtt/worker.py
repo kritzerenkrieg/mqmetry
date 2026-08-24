@@ -97,6 +97,12 @@ class MQTTWorker:
             self._publish_event("telemetry.invalid", {"client_id": client_id, "reason": "invalid_utf8"})
             return
 
+        # Ensure the device record exists even before the payload is validated.
+        # This prevents malformed or partial payloads from being lost under the
+        # wrong device identity and keeps device-specific event history correct.
+        self.registry.get_or_create(client_id)
+        self.registry.ensure_state(client_id)
+
         # Parse JSON
         try:
             payload = json.loads(payload_str)
@@ -132,11 +138,9 @@ class MQTTWorker:
 
     def _forward_to_integrations(self, client_id: str, validated: Dict[str, Any], raw: Dict[str, Any]):
         """Forward validated state to enabled integrations."""
-        # Integrations subscribe to events; this is a hook for direct forwarding.
-        self._publish_event(
-            "state.updated",
-            {"client_id": client_id, "values": validated, "raw": raw},
-        )
+        # Keep only the state.changed event as the canonical state transition.
+        # state.updated is redundant and creates noisy duplicate event rows.
+        return
 
     def _publish_event(self, event_type: str, payload: Dict[str, Any]):
         """Publish an event to the bus (fire-and-forget)."""

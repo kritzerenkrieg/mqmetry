@@ -113,8 +113,8 @@ export function DeviceDetail() {
     <div className="device-detail">
       <h1>{device.name || device.client_id}</h1>
       <div className="device-meta">
-        <span className={`badge ${device.online ? "badge-online" : "badge-offline"}`}>
-          {device.online ? "ONLINE" : "OFFLINE"}
+        <span className={`badge ${device.state?.online ? "badge-online" : "badge-offline"}`}>
+          {device.state?.online ? "ONLINE" : "OFFLINE"}
         </span>
         <span className={`badge ${device.configured ? "badge-online" : "badge-warning"}`}>
           {device.configured ? "CONFIGURED" : "UNCONFIGURED"}
@@ -183,24 +183,28 @@ export function DeviceDetail() {
 
       <div className="detail-card">
         <h2>Events</h2>
-        <table className="events-table">
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Type</th>
-              <th>Payload</th>
-            </tr>
-          </thead>
-          <tbody>
-            {events.map((e, i) => (
-              <tr key={i}>
-                <td>{formatEventDate(e.created_at)}</td>
-                <td>{e.event_type}</td>
-                <td>{JSON.stringify(e.payload)}</td>
+        {events.length === 0 ? (
+          <p className="empty-state">No events recorded yet.</p>
+        ) : (
+          <table className="events-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Type</th>
+                <th>Payload</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {events.map((e, i) => (
+                <tr key={i}>
+                  <td>{formatEventDate(e.created_at)}</td>
+                  <td>{e.event_type}</td>
+                  <td>{JSON.stringify(e.payload)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
     </div>
   );

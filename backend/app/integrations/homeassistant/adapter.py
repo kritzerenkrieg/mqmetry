@@ -1,12 +1,9 @@
 """Home Assistant integration adapter.
 
-HA is an output adapter, never the internal device model or registry.
-The adapter reads architecture configuration and generates MQTT Discovery.
-
-Telemetry is forwarded as-is: every configured telemetry field becomes a
-generic ``sensor`` entity whose value is extracted from the device's JSON
-payload via ``value_json.<field_name>``. The platform does not reinterpret
-field types or semantics for HA — what the device publishes is what HA sees.
+HA is an output adapter. It reads architecture configuration, generates MQTT
+Discovery for each configured telemetry field, and forwards raw telemetry JSON
+to Home Assistant. Telemetry is forwarded as-is: each field becomes a generic
+``sensor`` entity reading ``value_json.<field_name>``.
 """
 from __future__ import annotations
 
@@ -19,6 +16,7 @@ import paho.mqtt.client as mqtt
 
 from app.config.architecture import (
     ArchitectureConfig,
+    FieldConfig,
     HomeAssistantIntegrationConfig,
 )
 from app.config.settings import Settings
@@ -28,16 +26,12 @@ logger = logging.getLogger(__name__)
 
 
 class HomeAssistantAdapter:
-    """Generates HA Discovery and publishes state to HA MQTT topics."""
-
     def __init__(self, settings: Settings, architecture: ArchitectureConfig):
         self.settings = settings
         self.architecture = architecture
         self.client: Optional[mqtt.Client] = None
         self._connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-
-    # -- helpers -----------------------------------------------------------
 
     def _ha_config_for_device(self, client_id: str) -> Optional[HomeAssistantIntegrationConfig]:
         device_config = self.architecture.devices.get(client_id)
@@ -51,61 +45,77 @@ class HomeAssistantAdapter:
     def _state_forwarding_enabled(self) -> bool:
         return self.client is not None and self._connected
 
-    def _state_topic(self, client_id: str, field_name: str) -> str:
-        """HA state topic per entity, aligned with the discovery namespace."""
+    def _state_topic(self, client_id: str, field_name: str, platform: str = "sensor") -> str:
         return (
-            f"{self.settings.ha_discovery_prefix}/sensor/"
+            f"{self.settings.ha_discovery_prefix}/{platform}/"
             f"{client_id}/{field_name}/state"
         )
 
-    def _discovery_topic(self, client_id: str, field_name: str) -> str:
-        return f"{self.settings.ha_discovery_prefix}/sensor/{client_id}/{field_name}/config"
+    def _discovery_topic(self, client_id: str, field_name: str, platform: str = "sensor") -> str:
+        return f"{self.settings.ha_discovery_prefix}/{platform}/{client_id}/{field_name}/config"
 
-    def _availability_topic(self, client_id: str, field_name: str) -> str:
+    def _availability_topic(self, client_id: str, field_name: str, platform: str = "sensor") -> str:
         return (
-            f"{self.settings.ha_discovery_prefix}/sensor/"
+            f"{self.settings.ha_discovery_prefix}/{platform}/"
             f"{client_id}/{field_name}/availability"
         )
 
     def _unique_id(self, client_id: str, field_name: str) -> str:
         return f"{client_id}_{field_name}".lower().replace("-", "_")
 
-    # -- discovery ---------------------------------------------------------
+    @staticmethod
+    def _entity_config(ha_config: HomeAssistantIntegrationConfig, field_name: str) -> Dict[str, Any]:
+        return ha_config.entities.get(field_name) or {}
 
     def _build_discovery_payload(
         self,
         client_id: str,
         field_name: str,
         ha_config: HomeAssistantIntegrationConfig,
+        field_config: Optional[FieldConfig] = None,
     ) -> Dict[str, Any]:
-        """Build a generic HA Discovery config payload for a telemetry field.
-
-        Telemetry is forwarded as-is. The entity is always a ``sensor`` and
-        its value is read from ``value_json.<field_name>`` — no per-field
-        type, platform, or class reinterpretation.
-        """
         device = ha_config.device
+        entity = self._entity_config(ha_config, field_name)
+
+        platform = entity.get("platform") or "sensor"
+        name = entity.get("name") or field_config.name if field_config is not None else field_name
+        value_template = entity.get("value_template") or f"{{{{ value_json.{field_name} }}}}"
 
         payload: Dict[str, Any] = {
-            "name": f"{client_id} {field_name}",
+            "name": name,
             "unique_id": self._unique_id(client_id, field_name),
-            "state_topic": self._state_topic(client_id, field_name),
-            "value_template": f"{{{{ value_json.{field_name} }}}}",
+            "state_topic": self._state_topic(client_id, field_name, platform),
+            "value_template": value_template,
             "device": {
                 "identifiers": [client_id],
                 "name": device.name or client_id,
                 "manufacturer": device.manufacturer,
-                "model": device.model,
+                "model": device.model or client_id,
             },
         }
 
+        if field_config and field_config.unit:
+            payload["unit_of_measurement"] = field_config.unit
+
+        for key, ha_key in (
+            ("device_class", "device_class"),
+            ("state_class", "state_class"),
+            ("unit_of_measurement", "unit_of_measurement"),
+            ("icon", "icon"),
+        ):
+            if entity.get(key):
+                payload[ha_key] = entity[key]
+
         status_config = self.architecture.devices[client_id].status
         if status_config.enabled:
-            payload["availability_topic"] = self._availability_topic(client_id, field_name)
+            payload["availability_topic"] = self._availability_topic(client_id, field_name, platform)
             payload["payload_available"] = "online"
             payload["payload_not_available"] = "offline"
 
         return payload
+
+    def _platform(self, ha_config: HomeAssistantIntegrationConfig, field_name: str) -> str:
+        return (self._entity_config(ha_config, field_name).get("platform")) or "sensor"
 
     def _publish_discovery_payloads(self, client_id: str) -> None:
         ha_config = self._ha_config_for_device(client_id)
@@ -113,49 +123,52 @@ class HomeAssistantAdapter:
             return
 
         device_config = self.architecture.devices[client_id]
-        for field_name in device_config.telemetry:
-            topic = self._discovery_topic(client_id, field_name)
-            payload = self._build_discovery_payload(client_id, field_name, ha_config)
+        for field_name, field_cfg in device_config.telemetry.items():
+            platform = self._platform(ha_config, field_name)
+            topic = self._discovery_topic(client_id, field_name, platform)
+            payload = self._build_discovery_payload(client_id, field_name, ha_config, field_cfg)
             self.client.publish(topic, json.dumps(payload), retain=True)
             logger.info("Published HA discovery for %s/%s", client_id, field_name)
 
     def publish_discovery(self, client_id: str) -> None:
-        """Publish HA Discovery config for a device.
-
-        Discovery always runs for devices with the HA integration enabled;
-        there is no global discovery toggle.
-        """
         if self.client is None or not self._connected:
             return
         self._publish_discovery_payloads(client_id)
 
-    # -- state / availability ------------------------------------------------
-
     def publish_state(self, client_id: str, values: Dict[str, Any]) -> None:
-        """Forward the raw telemetry JSON to every configured entity topic.
-
-        The full JSON object is published to each entity's ``state_topic`` so
-        the entity's ``value_template`` extracts its field. No transformation
-        or type reinterpretation is performed.
-        """
         if not self._state_forwarding_enabled():
             return
         if not values:
             return
-        if self._ha_config_for_device(client_id) is None:
+
+        ha_config = self._ha_config_for_device(client_id)
+        if ha_config is None:
             return
 
         device_config = self.architecture.devices.get(client_id)
         if device_config is None:
             return
 
-        payload = json.dumps(values)
+        normalized = dict(values)
+        telemetry_keys = {field_name.lower(): field_name for field_name in device_config.telemetry}
+        for key, value in list(normalized.items()):
+            if not isinstance(key, str):
+                continue
+            target = telemetry_keys.get(key.lower())
+            if target is not None and target != key:
+                normalized[target] = value
+                normalized.pop(key, None)
+
+        if not normalized:
+            return
+
+        payload = json.dumps(normalized)
         for field_name in device_config.telemetry:
-            self.client.publish(self._state_topic(client_id, field_name), payload, retain=True)
+            platform = self._platform(ha_config, field_name)
+            self.client.publish(self._state_topic(client_id, field_name, platform), payload, retain=True)
             logger.debug("Published HA state for %s on %s", client_id, field_name)
 
     def publish_availability(self, client_id: str, online: bool) -> None:
-        """Publish device availability to HA."""
         if not self._state_forwarding_enabled():
             return
 
@@ -163,11 +176,11 @@ class HomeAssistantAdapter:
         if device_config is None or not device_config.status.enabled:
             return
 
+        ha_config = self._ha_config_for_device(client_id)
         for field_name in device_config.telemetry:
-            topic = self._availability_topic(client_id, field_name)
+            platform = self._platform(ha_config, field_name)
+            topic = self._availability_topic(client_id, field_name, platform)
             self.client.publish(topic, "online" if online else "offline", retain=True)
-
-    # -- event handlers ------------------------------------------------------
 
     async def _on_state_updated(self, event_type: str, payload: Dict[str, Any]) -> None:
         client_id = payload.get("client_id")
@@ -190,8 +203,6 @@ class HomeAssistantAdapter:
             return
         self.publish_availability(client_id, False)
 
-    # -- paho lifecycle --------------------------------------------------------
-
     def on_connect(self, client, userdata, flags, rc):
         if rc == 0:
             self._connected = True
@@ -213,12 +224,15 @@ class HomeAssistantAdapter:
         publish_event_sync("integration.disconnected", {"name": "homeassistant", "rc": rc})
 
     def _subscribe_events(self) -> None:
-        event_bus.subscribe("state.updated", self._on_state_updated)
+        # state.updated was removed as redundant noise. HA still needs a live
+        # state stream, so it should subscribe to the canonical state change and
+        # telemetry receipt events.
+        event_bus.subscribe("state.changed", self._on_state_updated)
+        event_bus.subscribe("telemetry.received", self._on_state_updated)
         event_bus.subscribe("device.online", self._on_device_online)
         event_bus.subscribe("device.offline", self._on_device_offline)
 
     def start(self) -> None:
-        """Start the HA adapter (blocking)."""
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
 

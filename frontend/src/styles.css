@@ -170,13 +170,9 @@ tr:hover { background: #f7fafc; }
 
 .detail-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 20px;
   margin-bottom: 20px;
-}
-
-@media (max-width: 768px) {
-  .detail-grid { grid-template-columns: 1fr; }
 }
 
 .detail-card {
@@ -276,4 +272,9 @@ tr:hover { background: #f7fafc; }
   margin-top: 10px;
   color: #38a169;
   font-weight: 500;
+}
+
+.empty-state {
+  color: #718096;
+  padding: 12px 0;
 }

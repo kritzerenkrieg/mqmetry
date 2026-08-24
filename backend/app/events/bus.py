@@ -12,6 +12,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from app.database.models import Device, DeviceEvent
+from app.database.session import SessionLocal
+
 logger = logging.getLogger(__name__)
 
 EventHandler = Callable[[str, Dict[str, Any]], Awaitable[None]]
@@ -45,6 +48,8 @@ class EventBus:
         if len(self._history) > self._history_limit:
             self._history = self._history[-self._history_limit:]
 
+        self._persist_to_database(event)
+
         handlers = list(self._subscribers.get(event_type, []))
         handlers += list(self._subscribers.get("*", []))
         for handler in handlers:
@@ -52,6 +57,30 @@ class EventBus:
                 await handler(event_type, payload)
             except Exception:
                 logger.exception("Event handler failed for %s", event_type)
+
+    def _persist_to_database(self, event: Event) -> None:
+        client_id = (event.payload or {}).get("client_id")
+        if not client_id:
+            return
+
+        db = SessionLocal()
+        try:
+            device = db.query(Device).filter(Device.client_id == client_id).first()
+            if device is None:
+                return
+            db.add(
+                DeviceEvent(
+                    device_id=device.id,
+                    event_type=event.type,
+                    payload=event.payload,
+                    created_at=event.created_at,
+                )
+            )
+            db.commit()
+        except Exception:
+            logger.exception("Failed to persist device event %s for %s", event.type, client_id)
+        finally:
+            db.close()
 
     def recent_events(self, limit: int = 100) -> List[Event]:
         return self._history[-limit:]

@@ -44,11 +44,6 @@ def setup_logging(level: str = "INFO"):
 
 
 def refresh_runtime_architecture() -> ArchitectureConfig:
-    """Load the live runtime architecture from the database.
-
-    The DB-backed config is the canonical source of truth; the in-memory
-    architecture is only a working copy used by MQTT and HA adapters.
-    """
     db = SessionLocal()
     try:
         devices = {}
@@ -70,29 +65,20 @@ def refresh_runtime_architecture() -> ArchitectureConfig:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifespan: initialize DB, load config, start background tasks."""
     settings = get_settings()
     setup_logging(settings.log_level)
 
-    # Create tables
     Base.metadata.create_all(bind=engine)
-
-    # The runtime config is stored in Postgres as the source of truth.
-    # Hydrate the in-memory architecture from the database before starting the
-    # live MQTT/HA workers so they can emit the correct state payloads.
     app_state["architecture"] = refresh_runtime_architecture()
     logger.info(
         "Runtime device config loaded from Postgres: %s devices",
         len(app_state["architecture"].devices),
     )
 
-    # Set up WebSocket event forwarding
     setup_event_forwarding()
 
-    # Start background tasks
     tasks = []
 
-    # Status engine background task
     async def status_loop():
         from app.database.session import SessionLocal
 
@@ -113,7 +99,6 @@ async def lifespan(app: FastAPI):
 
     tasks.append(asyncio.create_task(status_loop()))
 
-    # Start MQTT worker in a thread (paho is blocking)
     def run_mqtt_worker():
         from app.database.session import SessionLocal
 
@@ -140,7 +125,6 @@ async def lifespan(app: FastAPI):
     mqtt_thread = threading.Thread(target=run_mqtt_worker, daemon=True)
     mqtt_thread.start()
 
-    # Start HA adapter in a thread
     def run_ha_adapter():
         adapter = HomeAssistantAdapter(settings, app_state["architecture"])
         app_state["ha_adapter"] = adapter
@@ -152,7 +136,6 @@ async def lifespan(app: FastAPI):
     logger.info("IoT Management Platform started")
     yield
 
-    # Shutdown
     if app_state.get("mqtt_worker"):
         app_state["mqtt_worker"].stop()
     if app_state.get("ha_adapter"):
