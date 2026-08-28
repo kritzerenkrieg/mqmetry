@@ -19,7 +19,6 @@ export function Dashboard() {
     api.listIntegrations().then(setIntegrations).catch(console.error);
     api.getEvents().then(setEvents).catch(console.error);
 
-    // WebSocket for real-time updates
     const protocol = window.location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${protocol}://${window.location.host}/ws/events`);
     ws.onopen = () => setWsConnected(true);
@@ -31,9 +30,7 @@ export function Dashboard() {
         if (data.type === "device.online" || data.type === "device.offline" || data.type === "state.changed") {
           api.listDevices().then(setDevices).catch(console.error);
         }
-      } catch {
-        // ignore
-      }
+      } catch {}
     };
     return () => ws.close();
   }, []);

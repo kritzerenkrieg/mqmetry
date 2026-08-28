@@ -17,6 +17,7 @@ import paho.mqtt.client as mqtt
 from app.config.architecture import (
     ArchitectureConfig,
     FieldConfig,
+    HomeAssistantDeviceConfig,
     HomeAssistantIntegrationConfig,
 )
 from app.config.settings import Settings
@@ -74,7 +75,11 @@ class HomeAssistantAdapter:
         ha_config: HomeAssistantIntegrationConfig,
         field_config: Optional[FieldConfig] = None,
     ) -> Dict[str, Any]:
-        device = ha_config.device
+        device = ha_config.device or HomeAssistantDeviceConfig(
+            name=None,
+            manufacturer="Inovasi",
+            model="default",
+        )
         entity = self._entity_config(ha_config, field_name)
 
         platform = entity.get("platform") or "sensor"
@@ -89,8 +94,8 @@ class HomeAssistantAdapter:
             "device": {
                 "identifiers": [client_id],
                 "name": device.name or client_id,
-                "manufacturer": device.manufacturer,
-                "model": device.model or client_id,
+                "manufacturer": device.manufacturer or "Inovasi",
+                "model": device.model or "default",
             },
         }
 
@@ -224,9 +229,6 @@ class HomeAssistantAdapter:
         publish_event_sync("integration.disconnected", {"name": "homeassistant", "rc": rc})
 
     def _subscribe_events(self) -> None:
-        # state.updated was removed as redundant noise. HA still needs a live
-        # state stream, so it should subscribe to the canonical state change and
-        # telemetry receipt events.
         event_bus.subscribe("state.changed", self._on_state_updated)
         event_bus.subscribe("telemetry.received", self._on_state_updated)
         event_bus.subscribe("device.online", self._on_device_online)

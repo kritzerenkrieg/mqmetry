@@ -80,9 +80,7 @@ export function DeviceDetail() {
         ) {
           refreshDevice();
         }
-      } catch {
-        // ignore
-      }
+      } catch {}
     };
 
     return () => ws.close();

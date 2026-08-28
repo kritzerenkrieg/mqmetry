@@ -66,11 +66,7 @@ class HomeAssistantDeviceConfig(BaseModel):
 
 class HomeAssistantIntegrationConfig(BaseModel):
     enabled: bool = True
-    device: HomeAssistantDeviceConfig = HomeAssistantDeviceConfig(
-        name=None,
-        manufacturer="Inovasi",
-        model=None,
-    )
+    device: Optional[HomeAssistantDeviceConfig] = None
     entities: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
 

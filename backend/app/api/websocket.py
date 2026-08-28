@@ -1,17 +1,12 @@
 """WebSocket endpoint for real-time event streaming to the Web UI."""
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
 from datetime import datetime, timezone
 from typing import List
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.events.bus import event_bus
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -44,7 +39,6 @@ async def websocket_events(websocket: WebSocket):
     await manager.connect(websocket)
     try:
         while True:
-            # Keep connection alive; events are pushed via event bus subscription
             await websocket.receive_text()
     except WebSocketDisconnect:
         manager.disconnect(websocket)

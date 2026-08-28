@@ -11,7 +11,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.config.architecture import ArchitectureConfig, DeviceConfig
-from app.database.models import Device, DeviceConfiguration, DeviceState
+from app.database.models import Device, DeviceState
 from app.events.bus import publish_event_sync
 
 logger = logging.getLogger(__name__)
@@ -56,32 +56,6 @@ class DeviceRegistry:
     def get_configuration(self, client_id: str) -> Optional[DeviceConfig]:
         """Get architecture config for a device, if configured."""
         return self.architecture.devices.get(client_id)
-
-    def save_configuration(self, client_id: str, config: DeviceConfig) -> Device:
-        """Persist architecture configuration for a device."""
-        device = self.get_or_create(client_id)
-        existing = (
-            self.db.query(DeviceConfiguration)
-            .filter(DeviceConfiguration.device_id == device.id)
-            .first()
-        )
-        if existing:
-            existing.config_json = config.model_dump()
-        else:
-            self.db.add(
-                DeviceConfiguration(
-                    device_id=device.id, config_json=config.model_dump()
-                )
-            )
-        device.configured = True
-        device.name = config.name
-        self.db.commit()
-        self.db.refresh(device)
-
-        publish_event_sync(
-            "device.configured", {"client_id": client_id}
-        )
-        return device
 
     def get_state(self, client_id: str) -> Optional[DeviceState]:
         device = self.get(client_id)

@@ -5,7 +5,6 @@ import asyncio
 import logging
 import threading
 from contextlib import asynccontextmanager
-from typing import Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,7 +16,6 @@ from app.config.settings import get_settings
 from app.database.models import Device, DeviceConfiguration
 from app.database.session import Base, SessionLocal, engine
 from app.devices.registry import DeviceRegistry
-from app.events.bus import event_bus
 from app.integrations.homeassistant.adapter import HomeAssistantAdapter
 from app.mqtt.worker import MQTTWorker
 from app.services.runtime import normalize_device_config
@@ -26,7 +24,6 @@ from app.status.engine import StatusEngine
 
 logger = logging.getLogger(__name__)
 
-# Global app state
 app_state = {
     "architecture": ArchitectureConfig(devices={}),
     "mqtt_worker": None,
@@ -151,10 +148,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS for frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure in production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

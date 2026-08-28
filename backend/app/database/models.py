@@ -6,10 +6,8 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
-    Integer,
     JSON,
     String,
-    Text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -25,7 +23,7 @@ class Device(Base):
 
     __tablename__ = "devices"
 
-    id: Mapped[int] = mapped_column(primary_key=True)  # DB-internal only
+    id: Mapped[int] = mapped_column(primary_key=True)
     client_id: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     discovered: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -104,16 +102,3 @@ class Integration(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-
-
-class IntegrationEntity(Base):
-    """Entity mapping for an integration (e.g. HA entity)."""
-
-    __tablename__ = "integration_entities"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    integration_id: Mapped[int] = mapped_column(ForeignKey("integrations.id"))
-    device_id: Mapped[int] = mapped_column(ForeignKey("devices.id"))
-    field_name: Mapped[str] = mapped_column(String(255))
-    entity_id: Mapped[str] = mapped_column(String(255))
-    entity_config: Mapped[dict] = mapped_column(JSON, default=dict)

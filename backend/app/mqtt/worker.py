@@ -15,12 +15,11 @@ import logging
 from typing import Any, Dict, Optional
 
 import paho.mqtt.client as mqtt
-from sqlalchemy.orm import Session
 
 from app.config.architecture import ArchitectureConfig
 from app.config.settings import Settings
 from app.devices.registry import DeviceRegistry
-from app.events.bus import event_bus, publish_event_sync
+from app.events.bus import publish_event_sync
 from app.state.manager import StateManager
 from app.status.engine import StatusEngine
 
@@ -87,9 +86,6 @@ class MQTTWorker:
             logger.debug("Ignoring non-device topic %s", topic)
             return
 
-        # Any MQTT client publishing to the device topic is automatically a
-        # valid/discoverable device. We do not gate device creation or
-        # telemetry acceptance on a discovery toggle.
         try:
             payload_str = msg.payload.decode("utf-8")
         except UnicodeDecodeError:
@@ -97,13 +93,9 @@ class MQTTWorker:
             self._publish_event("telemetry.invalid", {"client_id": client_id, "reason": "invalid_utf8"})
             return
 
-        # Ensure the device record exists even before the payload is validated.
-        # This prevents malformed or partial payloads from being lost under the
-        # wrong device identity and keeps device-specific event history correct.
         self.registry.get_or_create(client_id)
         self.registry.ensure_state(client_id)
 
-        # Parse JSON
         try:
             payload = json.loads(payload_str)
         except json.JSONDecodeError:
@@ -122,25 +114,8 @@ class MQTTWorker:
             )
             return
 
-        # Look up architecture configuration (optional enrichment)
-        config = self.architecture.devices.get(client_id)
-
-        # Dynamic ingestion: accept any JSON object payload as-is when the
-        # device is explicitly configured or auto-discovery is enabled.
-        validated = payload
-
-        # Update state
-        self.state_manager.update_state(client_id, validated, payload)
+        self.state_manager.update_state(client_id, payload, payload)
         self.status_engine.mark_online(client_id)
-
-        # Forward to integrations
-        self._forward_to_integrations(client_id, validated, payload)
-
-    def _forward_to_integrations(self, client_id: str, validated: Dict[str, Any], raw: Dict[str, Any]):
-        """Forward validated state to enabled integrations."""
-        # Keep only the state.changed event as the canonical state transition.
-        # state.updated is redundant and creates noisy duplicate event rows.
-        return
 
     def _publish_event(self, event_type: str, payload: Dict[str, Any]):
         """Publish an event to the bus (fire-and-forget)."""

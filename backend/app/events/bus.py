@@ -10,7 +10,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List
 
 from app.database.models import Device, DeviceEvent
 from app.database.session import SessionLocal
@@ -98,12 +98,9 @@ def publish_event_sync(event_type: str, payload: Dict[str, Any]) -> None:
     """
     try:
         asyncio.get_running_loop()
-        # We are inside an asyncio task — schedule fire-and-forget.
         asyncio.create_task(event_bus.publish(event_type, payload))
     except RuntimeError:
-        # No running loop (blocking thread) — execute synchronously.
         asyncio.run(event_bus.publish(event_type, payload))
 
 
-# Global event bus instance
 event_bus = EventBus()

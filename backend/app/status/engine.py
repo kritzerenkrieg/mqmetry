@@ -5,15 +5,13 @@ Extensible methods: mqtt_activity, mqtt_lwt, heartbeat, custom, disabled.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 
 from sqlalchemy.orm import Session
 
 from app.config.architecture import StatusConfig, StatusMethod
-from app.database.models import Device, DeviceState
+from app.database.models import Device
 from app.devices.registry import DeviceRegistry
 from app.events.bus import publish_event_sync
 
@@ -26,16 +24,6 @@ class StatusEngine:
     def __init__(self, db: Session, registry: DeviceRegistry):
         self.db = db
         self.registry = registry
-        self._check_interval = 5  # seconds
-
-    async def run(self) -> None:
-        """Background task that periodically evaluates device status."""
-        while True:
-            try:
-                self._evaluate_all()
-            except Exception:
-                logger.exception("Status evaluation failed")
-            await asyncio.sleep(self._check_interval)
 
     def _evaluate_all(self) -> None:
         for device in self.registry.list_devices():
@@ -52,7 +40,6 @@ class StatusEngine:
         now = datetime.now(timezone.utc)
         online = False
 
-        # Normalize last_seen to timezone-aware (SQLite stores naive datetimes)
         last_seen = state.last_seen
         if last_seen is not None and last_seen.tzinfo is None:
             last_seen = last_seen.replace(tzinfo=timezone.utc)
@@ -62,7 +49,6 @@ class StatusEngine:
                 timeout = timedelta(seconds=status_config.timeout)
                 online = (now - last_seen) <= timeout
         elif status_config.method == StatusMethod.MQTT_LWT:
-            # LWT handled by MQTT worker via will messages
             online = state.online
         elif status_config.method == StatusMethod.HEARTBEAT:
             if last_seen is not None:
@@ -92,14 +78,4 @@ class StatusEngine:
             self.db.commit()
             publish_event_sync(
                 "device.online", {"client_id": client_id}
-            )
-
-    def mark_offline(self, client_id: str) -> None:
-        """Mark a device offline (e.g. on LWT)."""
-        state = self.registry.ensure_state(client_id)
-        if state.online:
-            state.online = False
-            self.db.commit()
-            publish_event_sync(
-                "device.offline", {"client_id": client_id}
             )

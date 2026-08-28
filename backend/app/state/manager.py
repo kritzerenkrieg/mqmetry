@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from sqlalchemy.orm import Session
 
@@ -40,7 +40,6 @@ class StateManager:
         state = self.registry.ensure_state(client_id)
         now = datetime.now(timezone.utc)
 
-        # Detect state change
         changed = False
         for k, v in validated.items():
             if state.values.get(k) != v:

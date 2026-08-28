@@ -21,8 +21,6 @@ from app.services.runtime import RuntimeConfigService, normalize_device_config
 
 router = APIRouter(prefix="/api")
 
-# --- Schemas ---
-
 
 class DeviceSummary(BaseModel):
     client_id: str
@@ -65,9 +63,6 @@ class IntegrationStatus(BaseModel):
     connected: bool = False
 
 
-# --- Helpers ---
-
-
 def get_runtime_service() -> RuntimeConfigService:
     return RuntimeConfigService(get_settings())
 
@@ -91,9 +86,6 @@ def _get_config(db: Session, device_id: int) -> Optional[DeviceConfiguration]:
 
 def _get_state(db: Session, device_id: int) -> Optional[DeviceState]:
     return db.query(DeviceState).filter(DeviceState.device_id == device_id).first()
-
-
-# --- Devices ---
 
 
 @router.get("/devices", response_model=List[DeviceSummary])
@@ -231,9 +223,6 @@ def get_device_events(
     ]
 
 
-# --- Integrations ---
-
-
 @router.get("/integrations", response_model=List[IntegrationStatus])
 def list_integrations(db: Session = Depends(get_db)):
     integrations = db.query(Integration).all()
@@ -259,9 +248,6 @@ def get_home_assistant_status(db: Session = Depends(get_db)):
         "enabled": integration.enabled,
         "config": integration.config,
     }
-
-
-# --- Events ---
 
 
 @router.get("/events")
