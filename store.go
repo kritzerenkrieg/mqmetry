@@ -121,6 +121,10 @@ func OpenStore(path string) (*Store, error) {
 		s.Close()
 		return nil, err
 	}
+	if err := s.migrateDevices(); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("devices: %w", err)
+	}
 	if err := s.loadMappings(); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("mappings: %w", err)

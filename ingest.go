@@ -225,7 +225,7 @@ func StartSubscriber(cfg Config, s *Store, w *Writer) *Subscriber {
 		s.RecordSample(topic, m.Payload(), recv)
 		// A mapped topic becomes device records instead of flattened
 		// readings (F1).
-		if mp := s.MappingFor(topic); mp != nil {
+		if mp, _ := s.MappingForMessage(topic, m.Payload()); mp != nil {
 			evs, tsErr := mp.Extract(topic, m.Payload(), recv)
 			if tsErr != nil {
 				tsLog.Printf("ingest: %v", tsErr)

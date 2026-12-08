@@ -4,6 +4,16 @@ Subscribe to an MQTT broker, store numeric readings in SQLite, serve them over H
 
 Work in progress, run with [DLAD](https://github.com/kritzerenkrieg/dlad): start with [DECISIONS.md](DECISIONS.md), then [ARCHITECTURE.md](ARCHITECTURE.md) and [ROADMAP.md](ROADMAP.md). Agent rules are in [AGENTS.md](AGENTS.md).
 
+## Live demo
+
+**[mqmetry.kuritzu.de](https://mqmetry.kuritzu.de)**, view only, as a guest. 100 simulated devices in ten message formats (flat readings, a list of records per message, nested fields, two device types on one topic) send a heartbeat once a minute; each minute any of them may drop out for three minutes, so some are always offline.
+
+![A public dashboard: a camera's records by category, a count, and line charts of several devices](docs/dashboard.png)
+
+![The device list with online and offline status](docs/devices.png)
+
+![One camera's page: status, counts, averages, records over time by category and the latest records](docs/device.png)
+
 ## Run
 
 ```bash
@@ -47,8 +57,8 @@ All routes are under `/api/`; errors are JSON `{"error": "..."}`. Times in respo
 - `GET /api/me`: who you are (`auth`, `name`, `role`, `must_change`).
 - `GET /api/dashboards`, `GET|PUT|DELETE /api/dashboards/{id}`, `POST /api/dashboards`: `{"name", "public", "range_ms", "charts": [{"title", "topics": [names or MQTT filters]}]}`.
 - Devices (users; guests only for devices with a widget on a public dashboard):
-  - `GET /api/samples`, `GET /api/sample?topic=`: the newest payload of each topic, and whether it holds records or text.
-  - `GET|POST /api/mappings`, `PUT|DELETE /api/mappings/{id}`, `POST /api/mappings/preview` (what a mapping makes of a topic's last payload), `POST /api/mappings/{id}/delete-old-series`. A mapping is `{"name", "filter", "spec": {"records": "data.imp[]", "device": "data.id", "time": "data.imp[].timestamp", "zone": "Europe/Berlin", "labels": [...], "measures": [...], "offline_after": 300}}`; its creator or an admin may change it.
-  - `GET /api/devices`, `GET|PUT /api/devices/{id}` (rename), `GET /api/devices/{id}/records?from=&to=&limit=`, `GET /api/devices/{id}/query?agg=count|sum|avg|min|max&measure=&group=<label>&bucket=auto|1h&filter=<label>:<value>&from=&to=`.
+  - `GET /api/samples`, `GET /api/sample?topic=`: per topic the newest message of each kind (shape), and whether any holds records or text. `POST /api/mappings/preview` takes `"example": <index>` to preview one of them.
+  - `GET|POST /api/mappings`, `PUT|DELETE /api/mappings/{id}`, `POST /api/mappings/preview` (what a mapping makes of a topic's last payload), `POST /api/mappings/{id}/delete-old-series`. A mapping is `{"name", "filter", "spec": {"records": "data.imp[]", "device": "data.id", "time": "data.imp[].timestamp", "zone": "Europe/Berlin", "labels": [...], "measures": [...], "offline_after": 300, "when": [{"path": "action", "equals": ["send_data", "device_info"]}]}}`; its creator or an admin may change it. `when` tells several device types on one topic apart: a message goes to the first type whose conditions all hold (empty `equals`: the field only has to be present); types with conditions are tried first.
+  - `GET /api/devices`, `GET|PUT /api/devices/{id}` (`{"name"}` and/or `{"offline_after": seconds}`, `null` for the device type's default), `GET /api/devices/{id}/records?from=&to=&limit=`, `GET /api/devices/{id}/query?agg=count|sum|avg|min|max&measure=&group=<label>&bucket=auto|1h&filter=<label>:<value>&from=&to=`.
   - Dashboard charts may also be widgets: `{"type": "stat"|"gauge"|"bar"|"table"|"status", "device": id, "agg", "measure", "group", "min", "max"}`, or a stat, gauge or status of one topic.
 - With accounts on: `POST /api/login {"user","password"}` (sets a session cookie), `POST /api/logout`, `POST /api/me/password {"old","new"}`, and for admins `GET|POST /api/users`, `PUT|DELETE /api/users/{name}`. Scripts can send HTTP basic auth instead of the cookie. Request bodies must be `application/json`.

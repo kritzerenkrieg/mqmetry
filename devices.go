@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,10 +26,13 @@ import (
 // events' retention (F9).
 
 const deviceSchema = `
-CREATE TABLE IF NOT EXISTS samples (
-	topic   TEXT PRIMARY KEY,  -- MQTT topic
+DROP TABLE IF EXISTS samples; -- one message per topic; replaced by payload_samples
+CREATE TABLE IF NOT EXISTS payload_samples (
+	topic   TEXT NOT NULL,     -- MQTT topic
+	shape   TEXT NOT NULL,     -- hash of the payload's key paths
 	ts      INTEGER NOT NULL,  -- when it arrived, unix ms
-	payload BLOB NOT NULL      -- the newest payload, as received (F3)
+	payload BLOB NOT NULL,     -- the newest payload of this shape, as received (F3)
+	PRIMARY KEY (topic, shape)
 );
 CREATE TABLE IF NOT EXISTS mappings (
 	id      INTEGER PRIMARY KEY,
@@ -43,6 +49,7 @@ CREATE TABLE IF NOT EXISTS devices (
 	name       TEXT NOT NULL,
 	first_seen INTEGER NOT NULL,
 	last_seen  INTEGER NOT NULL,
+	offline_after INTEGER,       -- seconds without a message before offline; NULL = the mapping's default (F5)
 	UNIQUE (mapping, key)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -70,56 +77,132 @@ CREATE TABLE IF NOT EXISTS event_agg (
 
 const (
 	maxSampleBytes      = 64 << 10
-	maxSamples          = 20_000
 	maxRecordsPerMsg    = 1000
 	defaultOfflineAfter = 300 // seconds
 )
 
 // ---------------------------------------------------------------- samples (F3)
 
+// A topic can carry several kinds of message (records, heartbeats, ...).
+// The newest message of each shape is kept, a few shapes per topic, so the
+// mapping dialog can show every kind (F3).
+
+const (
+	maxShapesPerTopic = 4
+	maxSampleTotal    = 32 << 20 // bytes of samples kept in all
+)
+
 type sample struct {
+	shape   string
 	ts      int64
 	payload []byte
 	dirty   bool
 }
 
 type sampleBook struct {
-	mu sync.Mutex
-	m  map[string]*sample
+	mu    sync.Mutex
+	m     map[string][]*sample // topic -> newest first
+	total int
+	gone  []shapeKey // evicted shapes still to delete from the table
 }
 
-// RecordSample keeps the newest payload of a topic; Maintenance persists it.
+type shapeKey struct{ topic, shape string }
+
+// shapeOf names a payload's structure: its key paths, values ignored, list
+// items merged. Messages that differ only in values share a shape.
+func shapeOf(p []byte) string {
+	doc, ok := decodeJSON(p)
+	if !ok {
+		return "text"
+	}
+	paths := map[string]bool{}
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, c := range x {
+				walk(c, path+"."+k)
+			}
+			if len(x) == 0 {
+				paths[path+"{}"] = true
+			}
+		case []any:
+			for i, c := range x {
+				if i >= 20 {
+					break
+				}
+				walk(c, path+"[]")
+			}
+			if len(x) == 0 {
+				paths[path+"[]"] = true
+			}
+		default:
+			paths[path] = true
+		}
+	}
+	walk(doc, "")
+	keys := make([]string, 0, len(paths))
+	for k := range paths {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.Sum256([]byte(strings.Join(keys, "\n")))
+	return hex.EncodeToString(h[:8])
+}
+
+// RecordSample keeps the newest payload of each shape of a topic;
+// Maintenance persists it.
 func (s *Store) RecordSample(topic string, payload []byte, ts int64) {
 	if len(payload) > maxSampleBytes {
 		payload = payload[:maxSampleBytes]
 	}
+	shape := shapeOf(payload)
 	b := &s.samples
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if x := b.m[topic]; x != nil {
-		x.ts, x.payload, x.dirty = ts, append(x.payload[:0], payload...), true
-		return
+	list := b.m[topic]
+	for i, x := range list {
+		if x.shape == shape {
+			b.total += len(payload) - len(x.payload)
+			x.ts, x.payload, x.dirty = ts, append(x.payload[:0], payload...), true
+			copy(list[1:i+1], list[:i]) // newest first
+			list[0] = x
+			return
+		}
 	}
-	if len(b.m) >= maxSamples {
-		return
+	if b.total+len(payload) > maxSampleTotal {
+		return // budget spent: known shapes still update, new ones wait
 	}
-	b.m[topic] = &sample{ts, append([]byte(nil), payload...), true}
+	x := &sample{shape, ts, append([]byte(nil), payload...), true}
+	list = append([]*sample{x}, list...)
+	b.total += len(payload)
+	if len(list) > maxShapesPerTopic {
+		old := list[len(list)-1]
+		list = list[:len(list)-1]
+		b.total -= len(old.payload)
+		b.gone = append(b.gone, shapeKey{topic, old.shape})
+	}
+	b.m[topic] = list
 }
 
 func (s *Store) loadSamples() error {
-	rows, err := s.w.Query(`SELECT topic, ts, payload FROM samples`)
+	rows, err := s.w.Query(`SELECT topic, shape, ts, payload FROM payload_samples ORDER BY topic, ts DESC`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	s.samples.m = map[string]*sample{}
+	b := &s.samples
+	b.m, b.total = map[string][]*sample{}, 0
 	for rows.Next() {
 		x := &sample{}
 		var t string
-		if err := rows.Scan(&t, &x.ts, &x.payload); err != nil {
+		if err := rows.Scan(&t, &x.shape, &x.ts, &x.payload); err != nil {
 			return err
 		}
-		s.samples.m[t] = x
+		if len(b.m[t]) < maxShapesPerTopic {
+			b.m[t] = append(b.m[t], x)
+			b.total += len(x.payload)
+		}
 	}
 	return rows.Err()
 }
@@ -129,19 +212,23 @@ func (s *Store) FlushSamples() error {
 	b := &s.samples
 	b.mu.Lock()
 	type row struct {
-		t  string
-		ts int64
-		p  []byte
+		t, shape string
+		ts       int64
+		p        []byte
 	}
 	var rows []row
-	for t, x := range b.m {
-		if x.dirty {
-			rows = append(rows, row{t, x.ts, append([]byte(nil), x.payload...)})
-			x.dirty = false
+	for t, list := range b.m {
+		for _, x := range list {
+			if x.dirty {
+				rows = append(rows, row{t, x.shape, x.ts, append([]byte(nil), x.payload...)})
+				x.dirty = false
+			}
 		}
 	}
+	gone := b.gone
+	b.gone = nil
 	b.mu.Unlock()
-	if len(rows) == 0 {
+	if len(rows) == 0 && len(gone) == 0 {
 		return nil
 	}
 	tx, err := s.w.Begin()
@@ -149,9 +236,14 @@ func (s *Store) FlushSamples() error {
 		return err
 	}
 	defer tx.Rollback()
+	for _, g := range gone {
+		if _, err := tx.Exec(`DELETE FROM payload_samples WHERE topic=? AND shape=?`, g.topic, g.shape); err != nil {
+			return err
+		}
+	}
 	for _, r := range rows {
-		if _, err := tx.Exec(`INSERT INTO samples(topic, ts, payload) VALUES (?,?,?)
-			ON CONFLICT(topic) DO UPDATE SET ts=excluded.ts, payload=excluded.payload`, r.t, r.ts, r.p); err != nil {
+		if _, err := tx.Exec(`INSERT INTO payload_samples(topic, shape, ts, payload) VALUES (?,?,?,?)
+			ON CONFLICT(topic, shape) DO UPDATE SET ts=excluded.ts, payload=excluded.payload`, r.t, r.shape, r.ts, r.p); err != nil {
 			return err
 		}
 	}
@@ -159,39 +251,52 @@ func (s *Store) FlushSamples() error {
 }
 
 type SampleInfo struct {
-	Topic      string `json:"topic"`
-	TS         int64  `json:"ts"`
-	Size       int    `json:"size"`
-	Structured bool   `json:"structured"` // has records or text fields: a candidate for a mapping
-	Mapping    int64  `json:"mapping,omitempty"`
+	Topic      string  `json:"topic"`
+	Mappings   []int64 `json:"mappings"`   // device types on this topic
+	TS         int64   `json:"ts"`         // newest message
+	Shapes     int     `json:"shapes"`     // kinds of message seen
+	Structured bool    `json:"structured"` // some kind has records or text: a candidate for a mapping
 }
 
 func (s *Store) Samples() []SampleInfo {
 	b := &s.samples
 	b.mu.Lock()
 	out := make([]SampleInfo, 0, len(b.m))
-	for t, x := range b.m {
-		out = append(out, SampleInfo{Topic: t, TS: x.ts, Size: len(x.payload), Structured: structured(x.payload)})
+	for t, list := range b.m {
+		si := SampleInfo{Topic: t, Shapes: len(list)}
+		for _, x := range list {
+			si.TS = max(si.TS, x.ts)
+			si.Structured = si.Structured || structured(x.payload)
+		}
+		out = append(out, si)
 	}
 	b.mu.Unlock()
 	for i := range out {
-		if m := s.MappingFor(out[i].Topic); m != nil {
-			out[i].Mapping = m.ID
+		out[i].Mappings = []int64{}
+		for _, m := range s.MappingsFor(out[i].Topic) {
+			out[i].Mappings = append(out[i].Mappings, m.ID)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Topic < out[j].Topic })
 	return out
 }
 
-func (s *Store) Sample(topic string) (int64, []byte, bool) {
+// Example is one kept message of a topic.
+type Example struct {
+	TS      int64
+	Payload []byte
+}
+
+// Examples returns a topic's kept messages, one per shape, newest first.
+func (s *Store) Examples(topic string) []Example {
 	b := &s.samples
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	x := b.m[topic]
-	if x == nil {
-		return 0, nil, false
+	var out []Example
+	for _, x := range b.m[topic] {
+		out = append(out, Example{x.ts, append([]byte(nil), x.payload...)})
 	}
-	return x.ts, append([]byte(nil), x.payload...), true
+	return out
 }
 
 // structured reports whether a payload is JSON with an array of objects or
@@ -256,6 +361,29 @@ type MapSpec struct {
 	Labels       []string `json:"labels"`   // text fields to group and filter by
 	Measures     []string `json:"measures"` // numeric fields
 	OfflineAfter int64    `json:"offline_after"`
+	// When tells device types on one topic apart (F10): every condition
+	// must hold for a message to be this type. Empty: any message.
+	When []Condition `json:"when"`
+}
+
+// Condition tests one field of the message, outside the records list:
+// equal to one of Equals, or present at all when Equals is empty.
+type Condition struct {
+	Path   string   `json:"path"`
+	Equals []string `json:"equals"`
+}
+
+func (sp *MapSpec) accepts(doc any) bool {
+	for _, c := range sp.When {
+		v, ok := lookup(doc, c.Path)
+		if !ok || v == nil {
+			return false
+		}
+		if len(c.Equals) > 0 && !slices.Contains(c.Equals, scalarString(v)) {
+			return false
+		}
+	}
+	return true
 }
 
 type Mapping struct {
@@ -314,6 +442,30 @@ func (m *Mapping) validate() error {
 		}
 		seen[p] = true
 	}
+	if len(sp.When) > 10 {
+		return badf("at most 10 conditions")
+	}
+	for i := range sp.When {
+		if sp.When[i].Equals == nil {
+			sp.When[i].Equals = []string{}
+		}
+	}
+	for _, c := range sp.When {
+		if !validPath(c.Path) || strings.Contains(c.Path, "[]") {
+			return badf("condition field %q must be a path outside any list", c.Path)
+		}
+		if len(c.Equals) > 20 {
+			return badf("at most 20 values in a condition")
+		}
+		for _, v := range c.Equals {
+			if v == "" || len(v) > 200 {
+				return badf("condition values must be 1-200 characters")
+			}
+		}
+	}
+	if sp.When == nil {
+		sp.When = []Condition{}
+	}
 	if len(sp.Measures) == 0 && len(sp.Labels) == 0 {
 		return badf("mark at least one field as a measure or a label")
 	}
@@ -363,6 +515,9 @@ type Event struct {
 	TS       int64
 	Labels   map[string]string
 	Measures map[string]float64
+	// Touch marks a message without records (a heartbeat): it only shows
+	// the device is alive, and is not stored as a record.
+	Touch bool
 }
 
 // Extract turns one payload into events. tsErr reports an untrusted record
@@ -427,6 +582,21 @@ func (m *Mapping) Extract(topic string, payload []byte, recv int64) (out []Event
 			}
 		}
 		out = append(out, ev)
+	}
+	// No records, but the message names its device outside the records:
+	// the device is alive (F5).
+	if len(out) == 0 && (sp.Device == "" || prefix == "" || !strings.HasPrefix(sp.Device, prefix)) {
+		key := topic
+		if sp.Device != "" {
+			v, ok := lookup(doc, sp.Device)
+			if !ok {
+				return nil, tsErr
+			}
+			if key = scalarString(v); key == "" {
+				return nil, tsErr
+			}
+		}
+		out = append(out, Event{Mapping: m.ID, Device: key, TS: recv, Touch: true})
 	}
 	return out, tsErr
 }
@@ -533,16 +703,41 @@ func (s *Store) Mappings() []*Mapping {
 	return s.mappings
 }
 
-// MappingFor returns the first mapping (by id) whose filter matches topic.
-func (s *Store) MappingFor(topic string) *Mapping {
+// MappingsFor returns the device types whose filter matches topic, in the
+// order messages are tried: those with conditions first, then by id (F10).
+func (s *Store) MappingsFor(topic string) []*Mapping {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	var out []*Mapping
 	for _, m := range s.mappings {
 		if topicMatches(m.Filter, topic) {
-			return m
+			out = append(out, m)
 		}
 	}
-	return nil
+	s.mu.RUnlock()
+	sort.SliceStable(out, func(i, j int) bool {
+		return len(out[i].Spec.When) > 0 && len(out[j].Spec.When) == 0
+	})
+	return out
+}
+
+// MappingForMessage picks the device type of one message: the first of
+// MappingsFor whose conditions hold. claimed reports that the topic has
+// device types at all, even when none took this message.
+func (s *Store) MappingForMessage(topic string, payload []byte) (m *Mapping, claimed bool) {
+	ms := s.MappingsFor(topic)
+	if len(ms) == 0 {
+		return nil, false
+	}
+	doc, ok := decodeJSON(payload)
+	if !ok {
+		return nil, true
+	}
+	for _, m := range ms {
+		if m.Spec.accepts(doc) {
+			return m, true
+		}
+	}
+	return nil, true
 }
 
 func (s *Store) Mapping(id int64) (*Mapping, error) {
@@ -652,23 +847,28 @@ func (s *Store) DeleteSeriesUnder(filter string) (int, error) {
 // ---------------------------------------------------------------- devices (F5)
 
 type Device struct {
-	ID          int64    `json:"id"`
-	Mapping     int64    `json:"mapping"`
-	MappingName string   `json:"mapping_name"`
-	Key         string   `json:"key"`
-	Name        string   `json:"name"`
-	FirstSeen   int64    `json:"first_seen"`
-	LastSeen    int64    `json:"last_seen"`
-	Online      bool     `json:"online"`
-	PerMinute   float64  `json:"per_minute"` // records in the last hour / 60
-	Labels      []string `json:"labels"`
-	Measures    []string `json:"measures"`
+	ID          int64   `json:"id"`
+	Mapping     int64   `json:"mapping"`
+	MappingName string  `json:"mapping_name"`
+	Key         string  `json:"key"`
+	Name        string  `json:"name"`
+	FirstSeen   int64   `json:"first_seen"`
+	LastSeen    int64   `json:"last_seen"`
+	Online      bool    `json:"online"`
+	PerMinute   float64 `json:"per_minute"` // records in the last hour / 60
+	// OfflineAfter is how long the device may stay silent before it counts
+	// as offline, in seconds: its own setting, or the mapping's default.
+	OfflineAfter int64         `json:"offline_after"`
+	OfflineOwn   bool          `json:"offline_after_own"` // set on the device itself
+	own          sql.NullInt64 // the device's own setting, as stored
+	Labels       []string      `json:"labels"`
+	Measures     []string      `json:"measures"`
 }
 
 var errNoDevice = errors.New("no such device")
 
 func (s *Store) Devices(ctx context.Context, only map[int64]bool) ([]Device, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen,
+	rows, err := s.r.QueryContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen, d.offline_after,
 		(SELECT count(*) FROM events e WHERE e.device=d.id AND e.ts>=?) FROM devices d ORDER BY d.name, d.id`,
 		time.Now().Add(-time.Hour).UnixMilli())
 	if err != nil {
@@ -680,7 +880,7 @@ func (s *Store) Devices(ctx context.Context, only map[int64]bool) ([]Device, err
 	for rows.Next() {
 		var d Device
 		var n int64
-		if err := rows.Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &n); err != nil {
+		if err := rows.Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &d.own, &n); err != nil {
 			return nil, err
 		}
 		if only != nil && !only[d.ID] {
@@ -695,9 +895,18 @@ func (s *Store) Devices(ctx context.Context, only map[int64]bool) ([]Device, err
 
 func (s *Store) fillDevice(d *Device, now int64) {
 	d.Labels, d.Measures = []string{}, []string{}
+	defer func() {
+		if d.own.Valid && d.own.Int64 > 0 {
+			d.OfflineAfter, d.OfflineOwn = d.own.Int64, true
+		}
+		if d.OfflineAfter <= 0 {
+			d.OfflineAfter = defaultOfflineAfter
+		}
+		d.Online = now-d.LastSeen <= d.OfflineAfter*1000
+	}()
 	if m, err := s.Mapping(d.Mapping); err == nil {
 		d.MappingName = m.Name
-		d.Online = now-d.LastSeen <= m.Spec.OfflineAfter*1000
+		d.OfflineAfter = m.Spec.OfflineAfter
 		for _, p := range m.Spec.Labels {
 			d.Labels = append(d.Labels, m.Spec.fieldName(p))
 		}
@@ -710,9 +919,9 @@ func (s *Store) fillDevice(d *Device, now int64) {
 func (s *Store) Device(ctx context.Context, id int64) (Device, error) {
 	var d Device
 	var n int64
-	err := s.r.QueryRowContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen,
+	err := s.r.QueryRowContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen, d.offline_after,
 		(SELECT count(*) FROM events e WHERE e.device=d.id AND e.ts>=?) FROM devices d WHERE d.id=?`,
-		time.Now().Add(-time.Hour).UnixMilli(), id).Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &n)
+		time.Now().Add(-time.Hour).UnixMilli(), id).Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &d.own, &n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, errNoDevice
 	}
@@ -722,6 +931,56 @@ func (s *Store) Device(ctx context.Context, id int64) (Device, error) {
 	d.PerMinute = float64(n) / 60
 	s.fillDevice(&d, time.Now().UnixMilli())
 	return d, nil
+}
+
+const maxOfflineAfter = 30 * 24 * 3600 // seconds
+
+// SetDeviceOffline sets how long a device may stay silent before it counts
+// as offline (F5); 0 goes back to the mapping's default.
+func (s *Store) SetDeviceOffline(id, seconds int64) error {
+	if seconds != 0 && (seconds < 10 || seconds > maxOfflineAfter) {
+		return badf("offline_after must be between 10 seconds and 30 days")
+	}
+	var v any
+	if seconds != 0 {
+		v = seconds
+	}
+	res, err := s.w.Exec(`UPDATE devices SET offline_after=? WHERE id=?`, v, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNoDevice
+	}
+	return nil
+}
+
+// migrateDevices adds columns that devices tables made by earlier versions
+// lack.
+func (s *Store) migrateDevices() error {
+	rows, err := s.w.Query(`SELECT name FROM pragma_table_info('devices')`)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return err
+		}
+		have[n] = true
+	}
+	rows.Close() // one writer connection: free it before the next statement
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !have["offline_after"] {
+		if _, err := s.w.Exec(`ALTER TABLE devices ADD COLUMN offline_after INTEGER`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) RenameDevice(id int64, name string) error {
@@ -778,6 +1037,12 @@ func (s *Store) writeEvents(tx *sql.Tx, evs []Event) (newDevices map[string]int6
 		}
 		if created {
 			newDevices[strconv.FormatInt(ev.Mapping, 10)+"\x00"+ev.Device] = id
+		}
+		if ev.Touch {
+			if ev.TS > last[id] {
+				last[id] = ev.TS
+			}
+			continue
 		}
 		lb, _ := json.Marshal(ev.Labels)
 		ms, _ := json.Marshal(ev.Measures)

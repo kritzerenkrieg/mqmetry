@@ -43,7 +43,7 @@ $("payload-hint").addEventListener("click", () => (location.hash = "#devices"));
 async function refreshPayloadHint() {
   try {
     const samples = await api("GET", "samples");
-    const open = samples.filter((s) => s.structured && !s.mapping).length;
+    const open = samples.filter((s) => s.structured && !s.mappings.length).length;
     const hint = $("payload-hint");
     hint.hidden = open === 0;
     hint.textContent = open + (open === 1 ? " topic has" : " topics have") + " records or text that can be configured as a device →";
@@ -394,7 +394,7 @@ async function openDevices() {
     : "No public devices." + (state.me.auth ? " Log in to see more." : "");
   if (devices.length) {
     const hr = document.createElement("tr");
-    hr.append(text("th", "Device"), text("th", "Status"), text("th", "Mapping"), text("th", "Last seen"), text("th", "Records/min", "num"));
+    hr.append(text("th", "Device"), text("th", "Status"), text("th", "Type"), text("th", "Last seen"), text("th", "Records/min", "num"));
     tbl.append(hr);
   }
   for (const d of devices) {
@@ -420,21 +420,28 @@ async function renderPayloads() {
   tbl.replaceChildren();
   const [samples, mappings] = await Promise.all([api("GET", "samples"), api("GET", "mappings")]);
   const byID = new Map(mappings.map((m) => [m.id, m]));
-  const rows = samples.filter((s) => s.structured || s.mapping);
+  const rows = samples.filter((s) => s.structured || s.mappings.length);
   if (!rows.length) {
     tbl.append(text("caption", "No messages with records or text seen yet."));
     return;
   }
   const hr = document.createElement("tr");
-  hr.append(text("th", "Topic"), text("th", "Last message"), text("th", "Mapping"), text("th", ""));
+  hr.append(text("th", "Topic"), text("th", "Last message"), text("th", "Device types"), text("th", ""));
   tbl.append(hr);
-  rows.sort((a, b) => (!!a.mapping - !!b.mapping) || a.topic.localeCompare(b.topic));
+  rows.sort((a, b) => (!!a.mappings.length - !!b.mappings.length) || a.topic.localeCompare(b.topic));
   for (const s of rows) {
-    const m = byID.get(s.mapping);
+    const types = s.mappings.map((id) => byID.get(id)).filter(Boolean);
     const tr = document.createElement("tr");
+    const kinds = document.createElement("td");
+    if (!types.length) kinds.textContent = "–";
+    for (const m of types) {
+      const b = button(m.name, () => openMapping(s.topic, m));
+      b.title = "Edit device type " + m.name + (m.spec.when.length ? " (" + m.spec.when.map(condText).join(", ") + ")" : "");
+      kinds.append(b, " ");
+    }
     const act = document.createElement("td");
-    act.append(button(m ? "Edit mapping" : "Configure as device", () => openMapping(s.topic, m), m ? "" : "primary"));
-    tr.append(text("td", s.topic), text("td", fmtAge(s.ts) + " ago"), text("td", m ? m.name : "–"), act);
+    act.append(button(types.length ? "+ Device type" : "Configure as device", () => openMapping(s.topic, null), types.length ? "" : "primary"));
+    tr.append(text("td", s.topic + (s.shapes > 1 ? " (" + s.shapes + " kinds of message)" : "")), text("td", fmtAge(s.ts) + " ago"), kinds, act);
     tbl.append(tr);
   }
   refreshPayloadHint();
@@ -478,7 +485,11 @@ function renderDevicePage() {
   name.readOnly = !isUser();
   name.title = "device id: " + d.key;
   $("device-status").replaceChildren(d.online ? statusEl("good", "Online") : statusEl("critical", "Offline"));
-  $("device-meta").textContent = "mapping " + d.mapping_name + " · id " + d.key + " · seen since " + fmtTime(d.first_seen) + " · " + fmtRate(d.per_minute) + " records/min";
+  $("device-offline").value = d.offline_after;
+  $("device-offline").readOnly = !isUser();
+  $("device-offline-reset").hidden = !d.offline_after_own || !isUser();
+  $("device-offline").title = d.offline_after_own ? "set on this device" : "the device type's default";
+  $("device-meta").textContent = "type " + d.mapping_name + " · id " + d.key + " · seen since " + fmtTime(d.first_seen) + " · " + fmtRate(d.per_minute) + " records/min";
   $("device-msg").textContent = "";
   const box = $("device-widgets");
   box.replaceChildren();
@@ -506,14 +517,33 @@ $("device-mapping").addEventListener("click", async () => {
   if (!m) return;
   // Use a topic the mapping matches that has a sample.
   const samples = await api("GET", "samples");
-  const s = samples.find((x) => x.mapping === m.id);
+  const s = samples.find((x) => x.mappings.includes(m.id));
   openMapping(s ? s.topic : m.filter, m);
 });
 
 // ---------------------------------------------------------------- mapping dialog (F1, F4, F8)
 
 const ROLE_NAMES = { ignore: "ignore", measure: "measure", label: "label", device: "device id", time: "time" };
-const map = { topic: "", mapping: null, sample: null, records: "", roles: new Map(), leaves: [], arrays: [], timer: 0 };
+const map = { topic: "", mapping: null, sample: null, example: 0, when: [], records: "", roles: new Map(), leaves: [], arrays: [], timer: 0 };
+
+function exampleDoc(ex) {
+  return ex && ex.json !== undefined && typeof ex.json === "object" && ex.json !== null ? ex.json : null;
+}
+
+// useExample shows the fields of another kept message. The mapping stays
+// as it is: the records list and roles were set on the first example.
+function useExample(i) {
+  map.example = i;
+  const doc = map.sample ? exampleDoc(map.sample.examples[i]) : null;
+  const w = doc ? walk(doc) : { leaves: [], arrays: [] };
+  map.leaves = w.leaves;
+  map.arrays = w.arrays;
+  renderTree();
+  renderWhen();
+  schedulePreview();
+}
+
+$("map-example").addEventListener("change", () => useExample(+$("map-example").value));
 
 function zoneList() {
   const dl = $("zones");
@@ -584,6 +614,7 @@ function suggest() {
 }
 
 function fromMapping(m) {
+  map.when = (m.spec.when || []).map((c) => ({ ...c }));
   map.records = m.spec.records || "";
   map.roles = new Map();
   if (m.spec.device) map.roles.set(m.spec.device, "device");
@@ -593,7 +624,8 @@ function fromMapping(m) {
 }
 
 function specFromRoles() {
-  const spec = { records: map.records, device: "", time: "", labels: [], measures: [], zone: $("map-zone").value.trim(), offline_after: +$("map-offline").value || 300 };
+  const spec = { records: map.records, device: "", time: "", labels: [], measures: [], zone: $("map-zone").value.trim(), offline_after: +$("map-offline").value || 300,
+    when: map.when.filter((c) => c.path) };
   for (const [p, role] of map.roles) {
     const l = map.leaves.find((x) => x.path === p);
     if (l && l.inArray && l.inArray !== map.records) continue; // in a list that is not the records list
@@ -618,6 +650,9 @@ function renderTree() {
   if (!map.arrays.length && !map.leaves.length) {
     tree.append(text("p", "This message is not JSON, so it cannot be mapped.", "muted"));
     return;
+  }
+  if (map.records && !map.arrays.some((x) => x.path === map.records)) {
+    tree.append(text("p", "This message has no " + map.records + " list, so it holds no records; switch examples to edit the records list.", "muted small"));
   }
   if (map.arrays.length) {
     const r = document.createElement("div");
@@ -698,12 +733,14 @@ async function preview() {
   $("map-err").textContent = "";
   const spec = specFromRoles();
   try {
-    const out = await api("POST", "mappings/preview", { name: $("map-name").value || "preview", filter: $("map-filter").value.trim(), spec, topic: map.topic });
+    const out = await api("POST", "mappings/preview", { id: map.mapping ? map.mapping.id : 0, name: $("map-name").value || "preview", filter: $("map-filter").value.trim(), spec, topic: map.topic, example: map.example });
     const bits = [];
-    bits.push(out.records.length + " record" + (out.records.length === 1 ? "" : "s") + " from the last message");
+    bits.push(out.records.length + " record" + (out.records.length === 1 ? "" : "s") + " from this message");
+    if (!out.records.length && out.devices.length) bits.push("messages like this only mark the device as seen");
     if (out.devices.length) bits.push("device " + out.devices.join(", "));
     if (!out.matches) bits.push("⚠ the topic filter does not match " + map.topic);
-    if (out.taken && (!map.mapping || out.taken !== map.mapping.name)) bits.push("⚠ already mapped by “" + out.taken + "”, which comes first");
+    if (!out.accepts) bits.push("this message does not meet the conditions, so it is not this device type");
+    else if (out.taken) bits.push("⚠ device type “" + out.taken + "” takes this message first; add conditions to tell them apart");
     if (out.warning) bits.push("⚠ " + out.warning);
     note.textContent = bits.join(" · ");
     tbl.replaceChildren();
@@ -735,7 +772,7 @@ async function openMapping(topic, mapping) {
   $("map-err").textContent = "";
   $("map-note").textContent = "";
   $("map-preview").replaceChildren();
-  $("map-title").textContent = mapping ? "Mapping “" + mapping.name + "”" : "Configure as device";
+  $("map-title").textContent = mapping ? "Device type “" + mapping.name + "”" : "New device type";
   let sample;
   try {
     sample = await api("GET", "sample?" + new URLSearchParams({ topic }));
@@ -743,14 +780,47 @@ async function openMapping(topic, mapping) {
     sample = null;
   }
   map.sample = sample;
-  $("map-topic").textContent = sample
-    ? "Topic " + topic + " · last message " + fmtAge(sample.ts) + " ago"
+  const exs = sample ? sample.examples : [];
+  $("map-topic").textContent = exs.length
+    ? "Topic " + topic + " · last message " + fmtAge(exs[0].ts) + " ago"
     : "No message seen on " + topic + " since mqmetry started keeping samples; the preview needs one.";
-  const doc = sample && sample.json !== undefined ? sample.json : null;
-  const w = doc && typeof doc === "object" ? walk(doc) : { leaves: [], arrays: [] };
+  // One option per kind of message; start on one that has a records list.
+  const sel = $("map-example");
+  sel.replaceChildren();
+  // Device types on this topic, in the order a message tries them.
+  const types = exs.length ? (await api("GET", "mappings"))
+    .filter((m) => topicMatchesFilter(m.filter, topic))
+    .sort((a, b) => (!b.spec.when.length - !a.spec.when.length) || a.id - b.id) : [];
+  const takenBy = (doc) => (doc ? types.find((m) => acceptsDoc(m.spec, doc)) : null);
+  let pick = -1;
+  exs.forEach((ex, i) => {
+    const doc = exampleDoc(ex);
+    const w = doc ? walk(doc) : { leaves: [], arrays: [] };
+    const fields = w.leaves.filter((l) => l.kind === "leaf").length;
+    const what = !doc ? "not JSON" : w.arrays.length ? "list " + w.arrays[0].path + ", " + fields + " fields" : "no list, " + fields + " fields";
+    const t = takenBy(doc);
+    sel.append(new Option(fmtAge(ex.ts) + " ago · " + what + (types.length ? " → " + (t ? t.name : "no device type yet") : ""), String(i)));
+    if (pick < 0 && w.arrays.length) pick = i; // newest message that has a records list
+  });
+  if (pick < 0) pick = 0;
+  // A new type on a topic that has types already: start on a message none
+  // of them takes yet (one with a records list if possible).
+  if (!mapping && exs.length > 1) {
+    const free = exs.map((ex, i) => i).filter((i) => {
+      const doc = exampleDoc(exs[i]);
+      return doc && !takenBy(doc);
+    });
+    if (free.length) pick = free.find((i) => walk(exampleDoc(exs[i])).arrays.length) ?? free[0];
+  }
+  sel.value = String(pick);
+  $("map-example-wrap").hidden = exs.length < 2;
+  map.example = pick;
+  const doc = exs.length ? exampleDoc(exs[pick]) : null;
+  const w = doc ? walk(doc) : { leaves: [], arrays: [] };
   map.leaves = w.leaves;
   map.arrays = w.arrays;
-  if (mapping) fromMapping(mapping); else suggest();
+  if (mapping) fromMapping(mapping); else { map.when = []; suggest(); }
+  renderWhen();
   const editable = canEditMapping(mapping);
   $("map-name").value = mapping ? mapping.name : (topic.split("/").filter(Boolean).slice(0, 1)[0] || topic);
   $("map-filter").value = mapping ? mapping.filter : topic;
@@ -760,11 +830,11 @@ async function openMapping(topic, mapping) {
   $("map-oldseries").hidden = !mapping || !editable;
   $("map-save").hidden = !editable;
   for (const id of ["map-name", "map-filter", "map-zone", "map-offline"]) $(id).readOnly = !editable;
-  if (!editable) $("map-err").textContent = "Only " + (mapping.owner || "its creator") + " or an admin can change this mapping.";
+  if (!editable) $("map-err").textContent = "Only " + (mapping.owner || "its creator") + " or an admin can change this device type.";
   renderTree();
   if (!editable) $("map-tree").querySelectorAll("select, input").forEach((el) => (el.disabled = true));
   $("map-dlg").showModal();
-  if (sample) preview();
+  if (exs.length) preview();
 }
 
 for (const id of ["map-filter", "map-zone", "map-offline"]) $(id).addEventListener("input", schedulePreview);
@@ -774,7 +844,8 @@ $("map-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const spec = specFromRoles();
   const body = { name: $("map-name").value.trim(), filter: $("map-filter").value.trim(), spec };
-  const msg = "Save this mapping?\n\nFrom now on, messages on " + body.filter + " are stored as device records, for everyone. " +
+  const msg = "Save this device type?\n\nFrom now on, messages on " + body.filter + (spec.when.length ? " where " + spec.when.map(condText).join(" and ") : "") +
+    " are stored as device records, for everyone. " +
     "They stop adding to the old flattened series, and past messages are not converted (only the last message is kept).";
   if (!confirm(msg)) return;
   try {
@@ -793,7 +864,7 @@ $("map-form").addEventListener("submit", async (ev) => {
 
 $("map-delete").addEventListener("click", async () => {
   const m = map.mapping;
-  if (!confirm("Delete mapping “" + m.name + "” with all its devices and their records? Messages on " + m.filter + " go back to being stored as flattened series.")) return;
+  if (!confirm("Delete device type “" + m.name + "” with all its devices and their records? Messages on " + m.filter + " go back to being stored as flattened series.")) return;
   try {
     await api("DELETE", "mappings/" + m.id);
     $("map-dlg").close();
@@ -884,4 +955,103 @@ function widgetControls(spec) {
     }
   }
   return row;
+}
+
+// ---------------------------------------------------------------- device type conditions (F10)
+
+function condText(c) {
+  return c.path + (!c.equals.length ? " is present" : c.equals.length === 1 ? " = " + c.equals[0] : " is one of " + c.equals.join(", "));
+}
+
+const scalarText = (v) => (v != null && typeof v !== "object" ? String(v) : "");
+const splitValues = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+
+// acceptsDoc is MapSpec.accepts on the client: do a type's conditions hold?
+function acceptsDoc(spec, doc) {
+  return (spec.when || []).every((c) => {
+    let v = doc;
+    for (const k of c.path.split(".")) v = v && typeof v === "object" && !Array.isArray(v) ? v[k] : undefined;
+    return v != null && (!c.equals.length || c.equals.includes(scalarText(v)));
+  });
+}
+
+// Fields a condition can test: outside any list, from the example shown.
+function condFields() {
+  return map.leaves.filter((l) => l.kind === "leaf" && !l.inArray && !l.bad);
+}
+
+function renderWhen() {
+  const box = $("map-when");
+  box.replaceChildren();
+  const editable = canEditMapping(map.mapping);
+  map.when.forEach((c, i) => {
+    const row = document.createElement("div");
+    row.className = "wctl";
+    const sel = document.createElement("select");
+    sel.setAttribute("aria-label", "Condition field");
+    const paths = condFields().map((l) => l.path);
+    if (c.path && !paths.includes(c.path)) paths.unshift(c.path); // not in this example
+    for (const p of paths) sel.append(new Option(p, p));
+    sel.value = c.path;
+    sel.disabled = !editable;
+    const val = document.createElement("input");
+    val.value = c.equals.join(", ");
+    val.placeholder = "any value (present); several: a, b";
+    val.setAttribute("aria-label", "Condition value");
+    val.readOnly = !editable;
+    sel.addEventListener("change", () => {
+      c.path = sel.value;
+      const l = map.leaves.find((x) => x.path === c.path);
+      c.equals = l && scalarText(l.value) ? [scalarText(l.value)] : [];
+      renderWhen();
+      schedulePreview();
+    });
+    val.addEventListener("input", () => { c.equals = splitValues(val.value); schedulePreview(); });
+    row.append(sel, text("span", "=", "muted small"), val);
+    if (editable) row.append(button("×", () => { map.when.splice(i, 1); renderWhen(); schedulePreview(); }));
+    box.append(row);
+  });
+  $("map-when-add").hidden = !editable;
+}
+
+$("map-when-add").addEventListener("click", () => {
+  const fields = condFields();
+  // Start with a field that names a kind of message, if there is one.
+  const l = fields.find((x) => /^(type|kind|action|model|event|msg_?type|device_?type)$/i.test(lastKey(x.path))) || fields[0];
+  if (!l) return;
+  map.when.push({ path: l.path, equals: scalarText(l.value) ? [scalarText(l.value)] : [] });
+  renderWhen();
+  schedulePreview();
+});
+
+// ---------------------------------------------------------------- per-device offline time (F5)
+
+async function saveOffline(value) {
+  const d = state.device;
+  try {
+    const out = await api("PUT", "devices/" + d.id, { offline_after: value });
+    Object.assign(d, out);
+    state.devInfo.set(d.id, d);
+    renderDevicePage();
+    $("device-msg").textContent = value === null ? "offline time back to the type default" : "offline time saved";
+  } catch (e) {
+    $("device-msg").textContent = "not saved: " + e.message;
+    $("device-offline").value = d.offline_after;
+  }
+}
+
+$("device-offline").addEventListener("change", () => {
+  const v = Math.round(+$("device-offline").value);
+  if (v > 0) saveOffline(v);
+});
+$("device-offline-reset").addEventListener("click", () => saveOffline(null));
+
+// MQTT filter match, as on the server.
+function topicMatchesFilter(filter, topic) {
+  const f = filter.split("/"), t = topic.split("/");
+  for (let i = 0; i < f.length; i++) {
+    if (f[i] === "#") return true;
+    if (i >= t.length || (f[i] !== "+" && f[i] !== t[i])) return false;
+  }
+  return f.length === t.length;
 }

@@ -110,6 +110,11 @@ Note: per the brief, open questions do not block milestones 1 and 2, so the B an
 - [x] Events table, retention and hourly aggregates (F2, F9). Done when: tests show group-by counts and averages per label equal to brute force, and ranges past retention answered from the aggregates.
 - [x] Mapping and device API with permissions (F4, F5, C12). Done when: tests show users creating mappings, only the creator or an admin editing them, and guests refused.
 - [x] Mapping dialog with tree, roles, zone and live preview; delete old series button (F4, F7). Done when: checked in a browser with a camera sample.
+- [x] Keep one example per kind of message, and count messages without records as "seen" (F3, F5). Done when: `TestSamplesPerShapeSurviveRestart` and `TestHeartbeatMarksDeviceSeen` pass, and the dialog switches between a records message and a heartbeat in a browser.
+- [x] Offline time per device, the device type's as default (F5). Done when: `TestDeviceOfflineAfter` and `TestDevicesTableUpgrade` pass and the device page sets and resets it in a browser.
+- [x] Several device types on one topic, told apart by conditions (F10). Done when: `TestDeviceTypesOnOneTopic` passes and the dialog makes a camera and a counter type on one topic in a browser.
+- [x] Triage F11 (F11). Done when: it is not a Question.
+- [x] The example picker shows which device type takes each kind of message (F11). Done when: checked in a browser on a topic with two types.
 - [ ] Check on the host with a real device (F1, F5). Done when: a real topic with records, mapped in the dialog, shows its device with records arriving and the right local times.
 - [x] Device list and device page (F5). Done when: the list shows last seen and online/offline, and a device page shows its widgets.
 - [x] Widgets: stat tile, bar by label, records table, gauge and status (F6). Done when: each renders on synthetic data in light and dark, and can be added to a dashboard.

@@ -80,7 +80,10 @@
         <input id="device-name" class="title-big" aria-label="Device name" maxlength="100">
         <span id="device-status"></span>
         <span id="device-meta" class="muted small"></span>
-        <button id="device-mapping" class="user-only">Edit mapping</button>
+        <label class="check example-pick small user-only" title="How long the device may stay silent before it counts as offline">Offline after
+          <input id="device-offline" type="number" min="10" step="10" class="num" aria-label="Offline after, seconds"> s
+          <button id="device-offline-reset" type="button" hidden>use type default</button></label>
+        <button id="device-mapping" class="user-only">Edit device type</button>
         <span id="device-msg" class="muted small"></span>
       </div>
       <div id="device-widgets" class="grid"></div>
@@ -91,9 +94,12 @@
     <form id="map-form">
       <h2 id="map-title">Configure as device</h2>
       <p class="muted small" id="map-topic"></p>
+      <label class="check example-pick" id="map-example-wrap" hidden>Example message
+        <select id="map-example" aria-label="Example message"></select>
+        <span class="muted small">this topic sends more than one kind of message</span></label>
       <div class="map-cols">
         <div>
-          <h3>Fields <span class="muted small">(from the last message)</span></h3>
+          <h3>Fields <span class="muted small">(from the example message)</span></h3>
           <p class="muted small">Pick the list that holds the records, then a role for each field. Measures are numbers to chart; labels are text to group and filter by.</p>
           <div id="map-tree" class="tree"></div>
         </div>
@@ -102,9 +108,13 @@
             <label>Name <input id="map-name" required maxlength="100"></label>
             <label>Topic filter <input id="map-filter" required maxlength="256" title="MQTT filter; + and # allowed"></label>
             <label>Time zone for times without one <input id="map-zone" list="zones" required></label>
-            <label>Offline after (seconds) <input id="map-offline" type="number" min="10" step="10"></label>
+            <label>Default offline after (seconds) <input id="map-offline" type="number" min="10" step="10" title="Each device can override this on its page"></label>
           </div>
           <datalist id="zones"></datalist>
+          <h3>Applies when</h3>
+          <p class="muted small">Conditions on the message that make it this device type, for topics that carry more than one type. Leave empty if every message here is this type. An empty value means the field only has to be present.</p>
+          <div id="map-when"></div>
+          <button type="button" id="map-when-add">+ Condition</button>
           <h3>Preview</h3>
           <p id="map-note" class="small"></p>
           <div class="tablewrap"><table class="data" id="map-preview"></table></div>
@@ -112,7 +122,7 @@
         </div>
       </div>
       <div class="buttons">
-        <button type="button" id="map-delete" class="danger" hidden>Delete mapping</button>
+        <button type="button" id="map-delete" class="danger" hidden>Delete device type</button>
         <button type="button" id="map-oldseries" hidden>Delete old series</button>
         <span class="spacer"></span>
         <button type="button" id="map-cancel">Cancel</button>

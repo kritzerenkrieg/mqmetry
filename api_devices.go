@@ -57,26 +57,33 @@ func (a *api) listSamples(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, a.s.Samples())
 }
 
+type exampleOut struct {
+	TS   int64           `json:"ts"`
+	JSON json.RawMessage `json:"json,omitempty"` // the payload, when it is JSON
+	Text string          `json:"text,omitempty"` // otherwise, as text
+}
+
 type sampleOut struct {
-	Topic   string          `json:"topic"`
-	TS      int64           `json:"ts"`
-	JSON    json.RawMessage `json:"json,omitempty"` // the payload, when it is JSON
-	Text    string          `json:"text,omitempty"` // otherwise, as text
-	Mapping *Mapping        `json:"mapping,omitempty"`
+	Topic    string       `json:"topic"`
+	Examples []exampleOut `json:"examples"` // one per kind of message, newest first (F3)
 }
 
 func (a *api) getSample(w http.ResponseWriter, r *http.Request) {
 	topic := r.URL.Query().Get("topic")
-	ts, p, ok := a.s.Sample(topic)
-	if !ok {
+	exs := a.s.Examples(topic)
+	if len(exs) == 0 {
 		jsonError(w, "no payload seen on this topic yet", http.StatusNotFound)
 		return
 	}
-	out := sampleOut{Topic: topic, TS: ts, Mapping: a.s.MappingFor(topic)}
-	if json.Valid(p) {
-		out.JSON = p
-	} else {
-		out.Text = strings.ToValidUTF8(string(p), "�")
+	out := sampleOut{Topic: topic}
+	for _, e := range exs {
+		x := exampleOut{TS: e.TS}
+		if json.Valid(e.Payload) {
+			x.JSON = e.Payload
+		} else {
+			x.Text = strings.ToValidUTF8(string(e.Payload), "\uFFFD")
+		}
+		out.Examples = append(out.Examples, x)
 	}
 	writeJSON(w, out)
 }
@@ -84,10 +91,12 @@ func (a *api) getSample(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- mappings
 
 type mappingIn struct {
-	Name   string  `json:"name"`
-	Filter string  `json:"filter"`
-	Spec   MapSpec `json:"spec"`
-	Topic  string  `json:"topic"` // preview only: whose sample to read
+	Name    string  `json:"name"`
+	Filter  string  `json:"filter"`
+	Spec    MapSpec `json:"spec"`
+	ID      int64   `json:"id"`      // preview only: the device type being edited, if saved
+	Topic   string  `json:"topic"`   // preview only: whose sample to read
+	Example int     `json:"example"` // preview only: which kind of message, 0 = newest
 }
 
 func (a *api) listMappings(w http.ResponseWriter, _ *http.Request) {
@@ -103,6 +112,7 @@ type previewOut struct {
 	Devices []string   `json:"devices"`
 	Warning string     `json:"warning,omitempty"`
 	Matches bool       `json:"matches"` // the filter matches the sample's topic
+	Accepts bool       `json:"accepts"` // the conditions hold for this message
 	Taken   string     `json:"taken,omitempty"`
 }
 
@@ -121,16 +131,17 @@ func (a *api) previewMapping(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, "preview", err)
 		return
 	}
-	_, p, ok := a.s.Sample(in.Topic)
-	if !ok {
-		jsonError(w, "no payload seen on this topic yet", http.StatusNotFound)
+	exs := a.s.Examples(in.Topic)
+	if in.Example < 0 || in.Example >= len(exs) {
+		jsonError(w, "no such example message on this topic", http.StatusNotFound)
 		return
 	}
+	p := exs[in.Example].Payload
 	evs, tsErr := m.Extract(in.Topic, p, time.Now().UnixMilli())
 	out := previewOut{Records: []EventRow{}, Devices: []string{}, Matches: topicMatches(in.Filter, in.Topic)}
 	seen := map[string]bool{}
-	for i, e := range evs {
-		if i < 50 {
+	for _, e := range evs {
+		if !e.Touch && len(out.Records) < 50 {
 			out.Records = append(out.Records, EventRow{TS: e.TS, Labels: e.Labels, Measures: e.Measures})
 		}
 		if !seen[e.Device] {
@@ -141,8 +152,21 @@ func (a *api) previewMapping(w http.ResponseWriter, r *http.Request) {
 	if tsErr != nil {
 		out.Warning = tsErr.Error()
 	}
-	if other := a.s.MappingFor(in.Topic); other != nil {
-		out.Taken = other.Name
+	// Would this message reach the type being edited, or another one first?
+	if doc, ok := decodeJSON(p); ok {
+		out.Accepts = m.Spec.accepts(doc)
+		for _, other := range a.s.MappingsFor(in.Topic) {
+			if other.ID == in.ID || !other.Spec.accepts(doc) {
+				continue
+			}
+			if triedBefore(other, len(m.Spec.When) > 0, in.ID) {
+				out.Taken = other.Name
+				break
+			}
+		}
+	}
+	if !out.Accepts {
+		out.Records, out.Devices = []EventRow{}, []string{}
 	}
 	writeJSON(w, out)
 }
@@ -264,27 +288,57 @@ func (a *api) getDevice(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// PUT /api/devices/{id} {"name": ..}: by the mapping's creator or an admin.
+// PUT /api/devices/{id} {"name": .., "offline_after": seconds|null}: either
+// field may be left out; null offline_after goes back to the mapping's
+// default. By the mapping's creator or an admin.
 func (a *api) renameDevice(w http.ResponseWriter, r *http.Request) {
 	d, ok := a.deviceFor(w, r)
 	if !ok {
 		return
 	}
 	if m, err := a.s.Mapping(d.Mapping); err != nil || !canEditMapping(identOf(r), m) {
-		jsonError(w, "only the mapping's creator or an admin may rename its devices", http.StatusForbidden)
+		jsonError(w, "only the mapping's creator or an admin may change its devices", http.StatusForbidden)
 		return
 	}
 	var in struct {
-		Name string `json:"name"`
+		Name         *string         `json:"name"`
+		OfflineAfter json.RawMessage `json:"offline_after"`
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if err := a.s.RenameDevice(d.ID, in.Name); err != nil {
-		a.failDev(w, "rename device", err)
+	var offline *int64
+	if len(in.OfflineAfter) > 0 {
+		var v int64
+		if string(in.OfflineAfter) != "null" {
+			if err := json.Unmarshal(in.OfflineAfter, &v); err != nil || v == 0 {
+				jsonError(w, "offline_after must be a whole number of seconds, or null for the mapping's default", http.StatusBadRequest)
+				return
+			}
+		}
+		offline = &v
+	}
+	if in.Name == nil && offline == nil {
+		jsonError(w, "give name or offline_after", http.StatusBadRequest)
 		return
 	}
-	d.Name = strings.TrimSpace(in.Name)
+	if in.Name != nil {
+		if err := a.s.RenameDevice(d.ID, *in.Name); err != nil {
+			a.failDev(w, "rename device", err)
+			return
+		}
+	}
+	if offline != nil {
+		if err := a.s.SetDeviceOffline(d.ID, *offline); err != nil {
+			a.failDev(w, "update device", err)
+			return
+		}
+	}
+	d, err := a.s.Device(r.Context(), d.ID)
+	if err != nil {
+		a.failDev(w, "get device", err)
+		return
+	}
 	writeJSON(w, d)
 }
 
@@ -364,4 +418,15 @@ func autoBucket(s string, span int64) int64 {
 		return 0
 	}
 	return d.Milliseconds()
+}
+
+// triedBefore reports whether device type o gets a message before a type
+// with or without conditions and the given id (0: not saved yet, so last).
+// Same order as MappingsFor.
+func triedBefore(o *Mapping, hasWhen bool, id int64) bool {
+	oWhen := len(o.Spec.When) > 0
+	if oWhen != hasWhen {
+		return oWhen
+	}
+	return id == 0 || o.ID < id
 }

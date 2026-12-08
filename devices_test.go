@@ -99,15 +99,24 @@ func writeEvs(t *testing.T, s *Store, evs []Event) {
 	<-done
 }
 
-func TestSamplesSurviveRestart(t *testing.T) {
+// A made-up heartbeat on the same topic as camPayload: no records.
+const camHeartbeat = `{"action": "device_info", "data": {"id": "cam-01", "device_info": {"app_version": "1.0", "os": "linux"}, "timestamp": "2026-12-08 15:05:00"}}`
+
+func TestSamplesPerShapeSurviveRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "t.db")
 	s, err := OpenStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.RecordSample("a/b", []byte("old"), 1)
-	s.RecordSample("a/b", []byte(camPayload), 2)
-	s.RecordSample("c", []byte("42"), 3)
+	s.RecordSample("a/b", []byte(camPayload), 1)
+	s.RecordSample("a/b", []byte(camHeartbeat), 2)
+	// Same shape, other values: replaces the first, does not add a third.
+	other := strings.ReplaceAll(camPayload, `"adult"`, `"child"`)
+	s.RecordSample("a/b", []byte(other), 3)
+	s.RecordSample("c", []byte("42"), 4)
+	for i := 0; i < 10; i++ { // more shapes than kept: oldest dropped
+		s.RecordSample("d", []byte(fmt.Sprintf(`{"k%d": 1}`, i)), int64(10+i))
+	}
 	if err := s.FlushSamples(); err != nil {
 		t.Fatal(err)
 	}
@@ -117,16 +126,58 @@ func TestSamplesSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	ts, p, ok := s.Sample("a/b")
-	if !ok || ts != 2 || string(p) != camPayload {
-		t.Fatalf("sample after restart: %v %d %q", ok, ts, p)
+	exs := s.Examples("a/b")
+	if len(exs) != 2 || exs[0].TS != 3 || string(exs[0].Payload) != other || string(exs[1].Payload) != camHeartbeat {
+		t.Fatalf("examples after restart: %d %+v", len(exs), exs)
 	}
-	got := map[string]bool{}
+	if d := s.Examples("d"); len(d) != maxShapesPerTopic || d[0].TS != 19 {
+		t.Errorf("d keeps %d shapes, newest ts %d", len(d), d[0].TS)
+	}
+	var rows int
+	s.r.QueryRow(`SELECT count(*) FROM payload_samples WHERE topic='d'`).Scan(&rows)
+	if rows != maxShapesPerTopic {
+		t.Errorf("table keeps %d shapes of d", rows)
+	}
+	got := map[string]SampleInfo{}
 	for _, si := range s.Samples() {
-		got[si.Topic] = si.Structured
+		got[si.Topic] = si
 	}
-	if !got["a/b"] || got["c"] {
-		t.Errorf("structured flags %v", got)
+	if !got["a/b"].Structured || got["a/b"].Shapes != 2 || got["a/b"].TS != 3 || got["c"].Structured {
+		t.Errorf("sample infos %+v", got)
+	}
+}
+
+func TestHeartbeatMarksDeviceSeen(t *testing.T) {
+	s := openTest(t)
+	m := camMapping()
+	if err := s.SaveMapping(m, Ident{Role: roleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now().Add(-time.Hour).UnixMilli()
+	past := strings.ReplaceAll(camPayload, "2026-12-08 15:04", "2026-01-01 10:00") // records older than the heartbeat
+	evs, _ := m.Extract("camera/events", []byte(past), t0)
+	writeEvs(t, s, evs)
+	recv := time.Now().UnixMilli()
+	hb, _ := m.Extract("camera/events", []byte(camHeartbeat), recv)
+	if len(hb) != 1 || !hb[0].Touch || hb[0].Device != "cam-01" || hb[0].TS != recv {
+		t.Fatalf("heartbeat events %+v", hb)
+	}
+	writeEvs(t, s, hb)
+	ds, err := s.Devices(context.Background(), nil)
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("devices %+v %v", ds, err)
+	}
+	if ds[0].LastSeen != recv || !ds[0].Online {
+		t.Errorf("last seen %d online %v, want %d true", ds[0].LastSeen, ds[0].Online, recv)
+	}
+	var n int
+	s.r.QueryRow(`SELECT count(*) FROM events`).Scan(&n)
+	if n != 2 {
+		t.Errorf("%d records stored, want 2 (the heartbeat is not a record)", n)
+	}
+	// A heartbeat without the device field says nothing.
+	if none, _ := m.Extract("camera/events", []byte(`{"action":"ping"}`), recv); len(none) != 0 {
+		t.Errorf("ping events %+v", none)
 	}
 }
 
@@ -287,7 +338,7 @@ func TestMappedIngestAndAPI(t *testing.T) {
 	guest.want("GET", "/api/samples", "", 401)
 	guest.want("GET", "/api/mappings", "", 401)
 	rec := ann.want("GET", "/api/samples", "", 200)
-	if !strings.Contains(rec.Body.String(), `"topic":"camera/events","ts":`) {
+	if !strings.Contains(rec.Body.String(), `"topic":"camera/events","mappings":[]`) || !strings.Contains(rec.Body.String(), `"shapes":1,"structured":true`) {
 		t.Errorf("samples: %s", rec.Body)
 	}
 	ann.want("GET", "/api/sample?topic=camera/events", "", 200)
@@ -314,7 +365,7 @@ func TestMappedIngestAndAPI(t *testing.T) {
 	admin.want("PUT", "/api/mappings/"+id, body, 200)
 
 	// Ingest of the mapped topic now yields records, not readings.
-	mp := s.MappingFor("camera/events")
+	mp, _ := s.MappingForMessage("camera/events", []byte(camPayload))
 	if mp == nil {
 		t.Fatal("mapping not active")
 	}
@@ -376,5 +427,168 @@ func TestTierScanIgnoresOtherMetaKeys(t *testing.T) {
 	}
 	if v, ok := s.meta("wm:events"); !ok || v != 5 {
 		t.Errorf("unrelated meta key changed: %v %v", v, ok)
+	}
+}
+
+func TestDeviceOfflineAfter(t *testing.T) {
+	s := openTest(t)
+	m := camMapping()
+	m.Spec.OfflineAfter = 3600
+	if err := s.SaveMapping(m, Ident{Role: roleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	// Last heard from 20 minutes ago.
+	hb, _ := m.Extract("camera/events", []byte(camHeartbeat), time.Now().Add(-20*time.Minute).UnixMilli())
+	writeEvs(t, s, hb)
+	ctx := context.Background()
+	ds, _ := s.Devices(ctx, nil)
+	if len(ds) != 1 || !ds[0].Online || ds[0].OfflineAfter != 3600 || ds[0].OfflineOwn {
+		t.Fatalf("with the mapping default: %+v", ds)
+	}
+	id := ds[0].ID
+	if err := s.SetDeviceOffline(id, 600); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.Device(ctx, id); d.Online || d.OfflineAfter != 600 || !d.OfflineOwn {
+		t.Errorf("with its own 10 minutes: online %v after %d own %v", d.Online, d.OfflineAfter, d.OfflineOwn)
+	}
+	if err := s.SetDeviceOffline(id, 5); err == nil {
+		t.Error("accepted 5 seconds")
+	}
+	if err := s.SetDeviceOffline(id, 0); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.Device(ctx, id); !d.Online || d.OfflineAfter != 3600 || d.OfflineOwn {
+		t.Errorf("back to the default: %+v", d)
+	}
+
+	// Over the API: the mapping's creator or an admin, null resets.
+	for _, u := range []string{"ann:user", "bob:user"} {
+		n, r, _ := strings.Cut(u, ":")
+		if err := s.CreateUser(n, r, n+" password", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.w.Exec(`UPDATE mappings SET owner=(SELECT id FROM users WHERE name='ann')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadMappings(); err != nil {
+		t.Fatal(err)
+	}
+	h := NewAPI(s, NewHub(), true)
+	login := func(u string) *client {
+		c := &client{t: t, h: h}
+		c.want("POST", "/api/login", `{"user":"`+u+`","password":"`+u+` password"}`, 200)
+		return c
+	}
+	ann, bob := login("ann"), login("bob")
+	path := "/api/devices/" + itoa(id)
+	bob.want("PUT", path, `{"offline_after":120}`, 403)
+	rec := ann.want("PUT", path, `{"offline_after":120}`, 200)
+	if !strings.Contains(rec.Body.String(), `"offline_after":120,"offline_after_own":true`) {
+		t.Errorf("set: %s", rec.Body)
+	}
+	ann.want("PUT", path, `{"offline_after":"soon"}`, 400)
+	ann.want("PUT", path, `{"offline_after":1}`, 400)
+	ann.want("PUT", path, `{}`, 400)
+	rec = ann.want("PUT", path, `{"offline_after":null,"name":"door"}`, 200)
+	if !strings.Contains(rec.Body.String(), `"offline_after":3600,"offline_after_own":false`) || !strings.Contains(rec.Body.String(), `"name":"door"`) {
+		t.Errorf("reset: %s", rec.Body)
+	}
+}
+
+func TestDevicesTableUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A devices table as the first version made it, with one device.
+	for _, q := range []string{
+		`DROP TABLE devices`,
+		`CREATE TABLE devices (id INTEGER PRIMARY KEY, mapping INTEGER NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,
+			first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, UNIQUE (mapping, key))`,
+		`INSERT INTO devices VALUES (1, 1, 'cam-01', 'cam-01', 1, 2)`,
+	} {
+		if _, err := s.w.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	if s, err = OpenStore(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetDeviceOffline(1, 60); err != nil {
+		t.Fatalf("after upgrade: %v", err)
+	}
+	if d, err := s.Device(context.Background(), 1); err != nil || d.OfflineAfter != 60 || d.Key != "cam-01" {
+		t.Errorf("device after upgrade: %+v %v", d, err)
+	}
+}
+
+// Two device types on one topic, told apart by a field (F10).
+func TestDeviceTypesOnOneTopic(t *testing.T) {
+	s := openTest(t)
+	cam := camMapping()
+	cam.Spec.When = []Condition{{Path: "action", Equals: []string{"send_data", "device_info"}}}
+	counter := &Mapping{Name: "counter", Filter: "camera/events", Spec: MapSpec{
+		Device: "data.id", Measures: []string{"data.count"},
+		When: []Condition{{Path: "data.count"}}, // present at all
+	}}
+	other := &Mapping{Name: "anything", Filter: "camera/#", Spec: MapSpec{Labels: []string{"action"}}}
+	for _, m := range []*Mapping{other, cam, counter} { // catch-all saved first
+		if err := s.SaveMapping(m, Ident{Role: roleAdmin}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ payload, want string }{
+		{camPayload, "camera"},
+		{`{"action":"tick","data":{"id":"c-7","count":12}}`, "counter"},
+		{camHeartbeat, "camera"},                              // one of the camera's two actions
+		{`{"action":"reboot","data":{"id":"x"}}`, "anything"}, // no condition holds: the catch-all
+		{`not json`, ""},
+	} {
+		m, claimed := s.MappingForMessage("camera/events", []byte(c.payload))
+		got := ""
+		if m != nil {
+			got = m.Name
+		}
+		if got != c.want || !claimed {
+			t.Errorf("%.30s: type %q claimed %v, want %q", c.payload, got, claimed, c.want)
+		}
+	}
+	if _, claimed := s.MappingForMessage("elsewhere", []byte(camPayload)); claimed {
+		t.Error("a topic without device types was claimed")
+	}
+	bad := camMapping()
+	bad.Spec.When = []Condition{{Path: "data.imp[].category", Equals: []string{"adult"}}}
+	if err := bad.validate(); err == nil {
+		t.Error("accepted a condition inside the records list")
+	}
+
+	// The preview says which type a message reaches.
+	s.RecordSample("camera/events", []byte(camHeartbeat), 1)
+	s.RecordSample("camera/events", []byte(camPayload), 2) // newest: example 0
+	h := NewAPI(s, NewHub(), false)
+	c := &client{t: t, h: h}
+	spec, _ := json.Marshal(cam.Spec)
+	var pv previewOut
+	json.Unmarshal(c.want("POST", "/api/mappings/preview", `{"id":`+itoa(cam.ID)+`,"name":"camera","filter":"camera/events","topic":"camera/events","example":0,"spec":`+string(spec)+`}`, 200).Body.Bytes(), &pv)
+	if !pv.Accepts || pv.Taken != "" || len(pv.Records) != 2 {
+		t.Errorf("camera on its own message: %+v", pv)
+	}
+	json.Unmarshal(c.want("POST", "/api/mappings/preview", `{"id":`+itoa(cam.ID)+`,"name":"camera","filter":"camera/events","topic":"camera/events","example":1,"spec":`+string(spec)+`}`, 200).Body.Bytes(), &pv)
+	if !pv.Accepts || len(pv.Records) != 0 || len(pv.Devices) != 1 {
+		t.Errorf("camera on its heartbeat: %+v", pv)
+	}
+	ospec, _ := json.Marshal(other.Spec)
+	json.Unmarshal(c.want("POST", "/api/mappings/preview", `{"id":`+itoa(other.ID)+`,"name":"anything","filter":"camera/#","topic":"camera/events","example":0,"spec":`+string(ospec)+`}`, 200).Body.Bytes(), &pv)
+	if !pv.Accepts || pv.Taken != "camera" {
+		t.Errorf("catch-all on the camera message: %+v", pv)
+	}
+	rec := c.want("GET", "/api/samples", "", 200)
+	if !strings.Contains(rec.Body.String(), `"mappings":[`+itoa(cam.ID)+`,`+itoa(counter.ID)+`,`+itoa(other.ID)+`]`) {
+		t.Errorf("samples list device types in try order: %s", rec.Body)
 	}
 }

@@ -323,6 +323,24 @@ function destroyCharts() {
   state.charts = [];
 }
 
+// packRows lays dashboard cards out in their saved order with no holes: a
+// wide card takes two columns where two fit, and when the next card does not
+// fit in what is left of a row, the card before it widens to end the row.
+function packRows() {
+  const main = $("charts");
+  const cols = getComputedStyle(main).gridTemplateColumns.split(" ").filter(Boolean).length || 1;
+  let used = 0, prev = null, prevSpan = 0;
+  const set = (el, n) => { if (el.style.gridColumn !== "span " + n) el.style.gridColumn = "span " + n; };
+  for (const card of main.querySelectorAll(":scope > .card")) {
+    const s = Math.min(card.classList.contains("wide") ? 2 : 1, cols);
+    if (used + s > cols && prev) { set(prev, prevSpan + cols - used); used = 0; }
+    set(card, s);
+    prev = card; prevSpan = s;
+    used = (used + s) % cols;
+  }
+  if (used && prev) set(prev, prevSpan + cols - used);
+}
+
 function renderCharts() {
   destroyCharts();
   if (state.view !== "dash") {
@@ -673,6 +691,10 @@ window.addEventListener("beforeunload", (ev) => { if (state.dirty && canEdit()) 
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderCharts());
 
 async function boot() {
+  // Re-pack whenever cards come or go, or the column count may change.
+  const main = $("charts");
+  new MutationObserver(packRows).observe(main, { childList: true });
+  new ResizeObserver(packRows).observe(main);
   try {
     state.me = await api("GET", "me");
   } catch (e) {
