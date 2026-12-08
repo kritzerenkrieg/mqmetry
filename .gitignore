@@ -1,0 +1,7 @@
+/mqmetry
+*.db
+*.db-wal
+*.db-shm
+.env
+*.env
+!deploy/*.env.example

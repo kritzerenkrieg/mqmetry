@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mqmetry</title>
+<link rel="stylesheet" href="uPlot.min.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="viz-root" id="app">
+  <header class="bar">
+    <span class="brand">mqmetry</span>
+    <nav class="tabs" aria-label="View">
+      <button id="nav-dash" class="active">Dashboards</button>
+      <button id="nav-devices">Devices</button>
+    </nav>
+    <div class="dash dash-view" id="dashbar">
+      <select id="dash-select" aria-label="Dashboard"></select>
+      <input id="dash-name" class="edit-only" aria-label="Dashboard name" placeholder="Dashboard name" maxlength="100">
+      <label class="edit-only check" title="Public dashboards can be viewed without logging in">
+        <input type="checkbox" id="dash-public"> public</label>
+      <button id="dash-save" class="edit-only primary">Save</button>
+      <button id="dash-new" class="user-only">New</button>
+      <button id="dash-delete" class="edit-only danger">Delete</button>
+      <span id="dash-state" class="muted"></span>
+    </div>
+    <div class="range" role="group" aria-label="Time range">
+      <button data-span="3600000">1h</button>
+      <button data-span="21600000">6h</button>
+      <button data-span="86400000">24h</button>
+      <button data-span="604800000">7d</button>
+      <button data-span="2592000000">30d</button>
+      <button id="range-custom">Custom…</button>
+      <button id="back-live" class="primary" hidden>Back to live</button>
+      <span id="range-label" class="muted"></span>
+    </div>
+    <div class="who" id="who"></div>
+  </header>
+
+  <form id="custom-range" class="custom" hidden>
+    <label>From <input type="datetime-local" id="cr-from" step="1" required></label>
+    <label>To <input type="datetime-local" id="cr-to" step="1" required></label>
+    <button class="primary">Show</button>
+    <button type="button" id="cr-cancel">Cancel</button>
+  </form>
+
+  <div class="layout" id="dash-layout">
+    <aside id="topics" class="user-only">
+      <button id="payload-hint" class="hint" hidden></button>
+      <input id="topic-search" type="search" placeholder="Search topics" aria-label="Search topics">
+      <div id="topic-count" class="muted small"></div>
+      <ul id="topic-list"></ul>
+      <div class="add edit-only">
+        <select id="add-target" aria-label="Add selected topics to"></select>
+        <button id="add-btn" class="primary" disabled>Add</button>
+      </div>
+    </aside>
+    <main id="charts">
+      <p id="empty" class="empty" hidden></p>
+    </main>
+  </div>
+
+  <section id="devices-view" class="devices" hidden>
+    <div id="device-index">
+      <section class="card">
+        <h2>Devices</h2>
+        <p id="device-empty" class="muted" hidden></p>
+        <div class="tablewrap tall"><table class="data list" id="device-table"></table></div>
+      </section>
+      <section class="card user-only">
+        <h2>Payloads</h2>
+        <p class="muted small">Topics whose messages hold records or text. Configure one as a device to turn each record into a row you can count, group and chart.</p>
+        <div class="tablewrap tall"><table class="data list" id="payload-table"></table></div>
+      </section>
+    </div>
+    <div id="device-page" hidden>
+      <div class="device-head">
+        <button id="device-back">← All devices</button>
+        <input id="device-name" class="title-big" aria-label="Device name" maxlength="100">
+        <span id="device-status"></span>
+        <span id="device-meta" class="muted small"></span>
+        <button id="device-mapping" class="user-only">Edit mapping</button>
+        <span id="device-msg" class="muted small"></span>
+      </div>
+      <div id="device-widgets" class="grid"></div>
+    </div>
+  </section>
+
+  <dialog id="map-dlg" class="wide">
+    <form id="map-form">
+      <h2 id="map-title">Configure as device</h2>
+      <p class="muted small" id="map-topic"></p>
+      <div class="map-cols">
+        <div>
+          <h3>Fields <span class="muted small">(from the last message)</span></h3>
+          <p class="muted small">Pick the list that holds the records, then a role for each field. Measures are numbers to chart; labels are text to group and filter by.</p>
+          <div id="map-tree" class="tree"></div>
+        </div>
+        <div>
+          <div class="map-grid">
+            <label>Name <input id="map-name" required maxlength="100"></label>
+            <label>Topic filter <input id="map-filter" required maxlength="256" title="MQTT filter; + and # allowed"></label>
+            <label>Time zone for times without one <input id="map-zone" list="zones" required></label>
+            <label>Offline after (seconds) <input id="map-offline" type="number" min="10" step="10"></label>
+          </div>
+          <datalist id="zones"></datalist>
+          <h3>Preview</h3>
+          <p id="map-note" class="small"></p>
+          <div class="tablewrap"><table class="data" id="map-preview"></table></div>
+          <p class="error" id="map-err"></p>
+        </div>
+      </div>
+      <div class="buttons">
+        <button type="button" id="map-delete" class="danger" hidden>Delete mapping</button>
+        <button type="button" id="map-oldseries" hidden>Delete old series</button>
+        <span class="spacer"></span>
+        <button type="button" id="map-cancel">Cancel</button>
+        <button class="primary" id="map-save">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="login-dlg">
+    <form method="dialog" id="login-form">
+      <h2>Log in</h2>
+      <label>User <input id="login-user" autocomplete="username" required></label>
+      <label>Password <input id="login-pass" type="password" autocomplete="current-password" required></label>
+      <p class="error" id="login-err"></p>
+      <div class="buttons"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="ok">Log in</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="pw-dlg">
+    <form method="dialog" id="pw-form">
+      <h2>Change password</h2>
+      <p id="pw-note" class="muted"></p>
+      <label>Current password <input id="pw-old" type="password" autocomplete="current-password" required></label>
+      <label>New password <input id="pw-new" type="password" autocomplete="new-password" minlength="8" required></label>
+      <label>New password again <input id="pw-new2" type="password" autocomplete="new-password" minlength="8" required></label>
+      <p class="error" id="pw-err"></p>
+      <div class="buttons"><button value="cancel" id="pw-cancel" formnovalidate>Cancel</button><button class="primary" value="ok">Change</button></div>
+    </form>
+  </dialog>
+</div>
+<script src="uPlot.iife.min.js"></script>
+<script src="app.js"></script>
+<script src="devices.js"></script>
+</body>
+</html>

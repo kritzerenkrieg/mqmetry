@@ -1,0 +1,367 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// HTTP side of devices and payload mapping (phase F). Mappings may be made
+// by any logged-in user and changed by their creator or an admin (F4, C12).
+// Devices are readable by users; guests only read devices that have a widget
+// on a public dashboard.
+
+func registerDeviceRoutes(mux *http.ServeMux, a *api) {
+	mux.HandleFunc("GET /api/samples", a.need(roleUser, a.listSamples))
+	mux.HandleFunc("GET /api/sample", a.need(roleUser, a.getSample))
+	mux.HandleFunc("GET /api/mappings", a.need(roleUser, a.listMappings))
+	mux.HandleFunc("POST /api/mappings", a.need(roleUser, a.createMapping))
+	mux.HandleFunc("POST /api/mappings/preview", a.need(roleUser, a.previewMapping))
+	mux.HandleFunc("PUT /api/mappings/{id}", a.need(roleUser, a.updateMapping))
+	mux.HandleFunc("DELETE /api/mappings/{id}", a.need(roleUser, a.deleteMapping))
+	mux.HandleFunc("POST /api/mappings/{id}/delete-old-series", a.need(roleUser, a.deleteOldSeries))
+	mux.HandleFunc("GET /api/devices", a.need(roleGuest, a.listDevices))
+	mux.HandleFunc("GET /api/devices/{id}", a.need(roleGuest, a.getDevice))
+	mux.HandleFunc("PUT /api/devices/{id}", a.need(roleUser, a.renameDevice))
+	mux.HandleFunc("GET /api/devices/{id}/records", a.need(roleGuest, a.deviceRecords))
+	mux.HandleFunc("GET /api/devices/{id}/query", a.need(roleGuest, a.deviceQuery))
+}
+
+func canEditMapping(id Ident, m *Mapping) bool {
+	return id.Role == roleAdmin || (id.Role == roleUser && m.OwnerID == id.ID)
+}
+
+func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	n, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		jsonError(w, "bad id", http.StatusBadRequest)
+		return 0, false
+	}
+	return n, true
+}
+
+func (a *api) failDev(w http.ResponseWriter, what string, err error) {
+	if errors.Is(err, errNoMapping) || errors.Is(err, errNoDevice) {
+		jsonError(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	a.fail(w, what, err)
+}
+
+// ---------------------------------------------------------------- samples
+
+func (a *api) listSamples(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, a.s.Samples())
+}
+
+type sampleOut struct {
+	Topic   string          `json:"topic"`
+	TS      int64           `json:"ts"`
+	JSON    json.RawMessage `json:"json,omitempty"` // the payload, when it is JSON
+	Text    string          `json:"text,omitempty"` // otherwise, as text
+	Mapping *Mapping        `json:"mapping,omitempty"`
+}
+
+func (a *api) getSample(w http.ResponseWriter, r *http.Request) {
+	topic := r.URL.Query().Get("topic")
+	ts, p, ok := a.s.Sample(topic)
+	if !ok {
+		jsonError(w, "no payload seen on this topic yet", http.StatusNotFound)
+		return
+	}
+	out := sampleOut{Topic: topic, TS: ts, Mapping: a.s.MappingFor(topic)}
+	if json.Valid(p) {
+		out.JSON = p
+	} else {
+		out.Text = strings.ToValidUTF8(string(p), "�")
+	}
+	writeJSON(w, out)
+}
+
+// ---------------------------------------------------------------- mappings
+
+type mappingIn struct {
+	Name   string  `json:"name"`
+	Filter string  `json:"filter"`
+	Spec   MapSpec `json:"spec"`
+	Topic  string  `json:"topic"` // preview only: whose sample to read
+}
+
+func (a *api) listMappings(w http.ResponseWriter, _ *http.Request) {
+	ms := a.s.Mappings()
+	if ms == nil {
+		ms = []*Mapping{}
+	}
+	writeJSON(w, ms)
+}
+
+type previewOut struct {
+	Records []EventRow `json:"records"`
+	Devices []string   `json:"devices"`
+	Warning string     `json:"warning,omitempty"`
+	Matches bool       `json:"matches"` // the filter matches the sample's topic
+	Taken   string     `json:"taken,omitempty"`
+}
+
+// POST /api/mappings/preview: what a mapping would make of a topic's last
+// payload, without saving anything (F4).
+func (a *api) previewMapping(w http.ResponseWriter, r *http.Request) {
+	var in mappingIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	m := &Mapping{Name: in.Name, Filter: in.Filter, Spec: in.Spec}
+	if m.Name == "" {
+		m.Name = "preview"
+	}
+	if err := m.validate(); err != nil {
+		a.fail(w, "preview", err)
+		return
+	}
+	_, p, ok := a.s.Sample(in.Topic)
+	if !ok {
+		jsonError(w, "no payload seen on this topic yet", http.StatusNotFound)
+		return
+	}
+	evs, tsErr := m.Extract(in.Topic, p, time.Now().UnixMilli())
+	out := previewOut{Records: []EventRow{}, Devices: []string{}, Matches: topicMatches(in.Filter, in.Topic)}
+	seen := map[string]bool{}
+	for i, e := range evs {
+		if i < 50 {
+			out.Records = append(out.Records, EventRow{TS: e.TS, Labels: e.Labels, Measures: e.Measures})
+		}
+		if !seen[e.Device] {
+			seen[e.Device] = true
+			out.Devices = append(out.Devices, e.Device)
+		}
+	}
+	if tsErr != nil {
+		out.Warning = tsErr.Error()
+	}
+	if other := a.s.MappingFor(in.Topic); other != nil {
+		out.Taken = other.Name
+	}
+	writeJSON(w, out)
+}
+
+func (a *api) createMapping(w http.ResponseWriter, r *http.Request) {
+	var in mappingIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	m := &Mapping{Name: in.Name, Filter: in.Filter, Spec: in.Spec}
+	if err := a.s.SaveMapping(m, identOf(r)); err != nil {
+		a.failDev(w, "create mapping", err)
+		return
+	}
+	writeJSONCode(w, http.StatusCreated, m)
+}
+
+func (a *api) mappingFor(w http.ResponseWriter, r *http.Request, edit bool) (*Mapping, bool) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return nil, false
+	}
+	m, err := a.s.Mapping(id)
+	if err != nil {
+		a.failDev(w, "get mapping", err)
+		return nil, false
+	}
+	if edit && !canEditMapping(identOf(r), m) {
+		jsonError(w, "only its creator or an admin may change this mapping", http.StatusForbidden)
+		return nil, false
+	}
+	return m, true
+}
+
+func (a *api) updateMapping(w http.ResponseWriter, r *http.Request) {
+	old, ok := a.mappingFor(w, r, true)
+	if !ok {
+		return
+	}
+	var in mappingIn
+	if !readJSON(w, r, &in) {
+		return
+	}
+	m := &Mapping{ID: old.ID, Name: in.Name, Filter: in.Filter, Spec: in.Spec, Owner: old.Owner, OwnerID: old.OwnerID}
+	if err := a.s.SaveMapping(m, identOf(r)); err != nil {
+		a.failDev(w, "update mapping", err)
+		return
+	}
+	writeJSON(w, m)
+}
+
+func (a *api) deleteMapping(w http.ResponseWriter, r *http.Request) {
+	m, ok := a.mappingFor(w, r, true)
+	if !ok {
+		return
+	}
+	if err := a.s.DeleteMapping(m.ID); err != nil {
+		a.failDev(w, "delete mapping", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// POST /api/mappings/{id}/delete-old-series: removes the flattened series
+// the mapping's topics produced before it existed (F7).
+func (a *api) deleteOldSeries(w http.ResponseWriter, r *http.Request) {
+	m, ok := a.mappingFor(w, r, true)
+	if !ok {
+		return
+	}
+	n, err := a.s.DeleteSeriesUnder(m.Filter)
+	if err != nil {
+		a.failDev(w, "delete old series", err)
+		return
+	}
+	writeJSON(w, map[string]int{"deleted": n})
+}
+
+// ---------------------------------------------------------------- devices
+
+func (a *api) deviceFor(w http.ResponseWriter, r *http.Request) (Device, bool) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return Device{}, false
+	}
+	if identOf(r).Role == roleGuest && !a.s.PublicDevice(id) {
+		jsonError(w, errNoDevice.Error(), http.StatusNotFound)
+		return Device{}, false
+	}
+	d, err := a.s.Device(r.Context(), id)
+	if err != nil {
+		a.failDev(w, "get device", err)
+		return Device{}, false
+	}
+	return d, true
+}
+
+func (a *api) listDevices(w http.ResponseWriter, r *http.Request) {
+	var only map[int64]bool
+	if identOf(r).Role == roleGuest {
+		only = map[int64]bool{}
+		a.s.mu.RLock()
+		for id := range a.s.publicDevices {
+			only[id] = true
+		}
+		a.s.mu.RUnlock()
+	}
+	ds, err := a.s.Devices(r.Context(), only)
+	if err != nil {
+		a.fail(w, "list devices", err)
+		return
+	}
+	writeJSON(w, ds)
+}
+
+func (a *api) getDevice(w http.ResponseWriter, r *http.Request) {
+	if d, ok := a.deviceFor(w, r); ok {
+		writeJSON(w, d)
+	}
+}
+
+// PUT /api/devices/{id} {"name": ..}: by the mapping's creator or an admin.
+func (a *api) renameDevice(w http.ResponseWriter, r *http.Request) {
+	d, ok := a.deviceFor(w, r)
+	if !ok {
+		return
+	}
+	if m, err := a.s.Mapping(d.Mapping); err != nil || !canEditMapping(identOf(r), m) {
+		jsonError(w, "only the mapping's creator or an admin may rename its devices", http.StatusForbidden)
+		return
+	}
+	var in struct {
+		Name string `json:"name"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if err := a.s.RenameDevice(d.ID, in.Name); err != nil {
+		a.failDev(w, "rename device", err)
+		return
+	}
+	d.Name = strings.TrimSpace(in.Name)
+	writeJSON(w, d)
+}
+
+// GET /api/devices/{id}/records?from=&to=&limit=: newest records first.
+func (a *api) deviceRecords(w http.ResponseWriter, r *http.Request) {
+	d, ok := a.deviceFor(w, r)
+	if !ok {
+		return
+	}
+	from, to, ok := timeRange(w, r.URL.Query())
+	if !ok {
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	rows, err := a.s.DeviceEvents(r.Context(), d.ID, from, to, limit)
+	if err != nil {
+		a.fail(w, "device records", err)
+		return
+	}
+	writeJSON(w, rows)
+}
+
+// GET /api/devices/{id}/query?agg=&measure=&group=&bucket=&from=&to=&filter=label:value
+func (a *api) deviceQuery(w http.ResponseWriter, r *http.Request) {
+	d, ok := a.deviceFor(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	from, to, ok := timeRange(w, q)
+	if !ok {
+		return
+	}
+	eq := EventQuery{Device: d.ID, From: from, To: to, Measure: q.Get("measure"), Agg: q.Get("agg"), Group: q.Get("group")}
+	if eq.Agg == "" {
+		eq.Agg = "count"
+	}
+	if b := q.Get("bucket"); b != "" {
+		if eq.Bucket = autoBucket(b, to-from); eq.Bucket <= 0 {
+			jsonError(w, "bucket must be auto or a duration such as 1m, 1h or 1d", http.StatusBadRequest)
+			return
+		}
+	}
+	eq.Filter = map[string]string{}
+	for _, f := range q["filter"] {
+		k, v, ok := strings.Cut(f, ":")
+		if !ok || k == "" {
+			jsonError(w, "filter must be label:value", http.StatusBadRequest)
+			return
+		}
+		eq.Filter[k] = v
+	}
+	res, err := a.s.QueryEvents(r.Context(), eq)
+	if err != nil {
+		a.fail(w, "device query", err)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// autoBucket parses a bucket width; "auto" picks a round width giving at
+// most ~120 buckets over span (records are sparse; finer is mostly noise).
+func autoBucket(s string, span int64) int64 {
+	if s == "auto" {
+		for _, b := range []int64{minuteMS, 5 * minuteMS, 15 * minuteMS, hourMS, 6 * hourMS, 24 * hourMS, 7 * 24 * hourMS} {
+			if span/b <= 120 {
+				return b
+			}
+		}
+		return 30 * 24 * hourMS
+	}
+	d, err := parseDuration(s)
+	if err != nil || d < time.Second {
+		return 0
+	}
+	return d.Milliseconds()
+}

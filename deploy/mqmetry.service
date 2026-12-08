@@ -1,0 +1,41 @@
+[Unit]
+Description=mqmetry: MQTT readings to SQLite, with charts
+Documentation=https://github.com/kritzerenkrieg/mqmetry
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mqmetry
+Group=mqmetry
+# Secrets and the auth switch only; every other setting is in the database:
+#   sudo -u mqmetry mqmetry config -db /var/lib/mqmetry/mqmetry.db list
+EnvironmentFile=/etc/mqmetry/mqmetry.env
+Environment=MQMETRY_DB=/var/lib/mqmetry/mqmetry.db
+ExecStart=/usr/local/bin/mqmetry
+Restart=on-failure
+RestartSec=5
+# SIGTERM: mqmetry disconnects from the broker, commits every queued reading,
+# checkpoints the database and exits. Give it time to finish.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+StateDirectory=mqmetry
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
