@@ -405,11 +405,26 @@ function addToDashboard(spec) {
 const devFilter = { status: "", mapping: "", location: "" };
 let devList = [];
 
-// devMatch is DeviceFilter.Match on the client.
+// devMatch is DeviceFilter.Match on the client: the whole location, any
+// case, and "-" for none (G5).
 function devMatch(f, d) {
+  const loc = (f.location || "").trim();
   return (!f.status || d.online === (f.status === "online")) &&
     (!+f.mapping || d.mapping === +f.mapping) &&
-    (!f.location || (d.location || "").toLowerCase().includes(f.location.trim().toLowerCase()));
+    (!loc || (loc === "-" ? !d.location : (d.location || "").toLowerCase() === loc.toLowerCase()));
+}
+
+// sortedSet returns the distinct non-empty values, sorted.
+const sortedSet = (xs) => [...new Set(xs.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+
+// fillLocationFilter fills a location filter dropdown: any, none, then the
+// locations the devices have. A saved value no device has any more stays
+// listed, so the filter still shows what it holds.
+function fillLocationFilter(sel, devices, value) {
+  const locs = sortedSet(devices.map((d) => d.location));
+  if (value && value !== "-" && !locs.some((l) => l.toLowerCase() === value.toLowerCase())) locs.push(value);
+  sel.replaceChildren(new Option("Any location", ""), new Option("No location", "-"), ...locs.map((l) => new Option(l)));
+  sel.value = locs.find((l) => l.toLowerCase() === (value || "").toLowerCase()) || (value === "-" ? "-" : "");
 }
 
 // deviceTable fills tbl with one clickable row per device.
@@ -444,7 +459,8 @@ function devFilterWords(f, types) {
   const w = [];
   if (f.status) w.push(f.status);
   if (+f.mapping) w.push((types && types.get(+f.mapping)) || "type " + f.mapping);
-  if (f.location) w.push("location “" + f.location + "”");
+  if (f.location === "-") w.push("no location");
+  else if (f.location) w.push("location “" + f.location + "”");
   return w.join(" · ");
 }
 
@@ -483,14 +499,13 @@ async function openDevices() {
   tsel.value = types.has(+devFilter.mapping) ? devFilter.mapping : "";
   devFilter.mapping = tsel.value;
   $("devf-status").value = devFilter.status;
-  $("devf-location").value = devFilter.location;
-  const locs = [...new Set(devList.map((d) => d.location).filter(Boolean))].sort();
-  $("devf-locations").replaceChildren(...locs.map((l) => new Option(l)));
+  fillLocationFilter($("devf-location"), devList, devFilter.location);
+  devFilter.location = $("devf-location").value;
   renderDeviceList();
   if (isUser()) renderPayloads();
 }
 
-for (const [id, key, ev] of [["devf-status", "status", "change"], ["devf-type", "mapping", "change"], ["devf-location", "location", "input"]]) {
+for (const [id, key, ev] of [["devf-status", "status", "change"], ["devf-type", "mapping", "change"], ["devf-location", "location", "change"]]) {
   $(id).addEventListener(ev, () => {
     devFilter[key] = $(id).value;
     $("device-empty").hidden = devList.length > 0;
@@ -606,6 +621,8 @@ async function openDevice(id) {
     return;
   }
   state.device = d;
+  // The location dropdown lists every device's message location.
+  if (isUser() && !devList.length) devList = await api("GET", "devices").catch(() => []);
   renderCharts();
 }
 
@@ -636,13 +653,7 @@ function renderDevicePage() {
   $("device-offline").readOnly = !isUser();
   $("device-offline-reset").hidden = !d.offline_after_own || !isUser();
   $("device-offline").title = d.offline_after_own ? "set on this device" : "the device type's default";
-  const loc = $("device-location");
-  loc.value = d.location || "";
-  loc.readOnly = !isUser();
-  loc.placeholder = isUser() ? (d.location_payload ? "" : "none") : "–";
-  loc.title = d.location_own ? "set by hand" + (d.location_payload ? "; the messages say " + d.location_payload : "")
-    : d.location ? "from the device's messages" : "set one here, or give the device type a location field";
-  $("device-location-reset").hidden = !d.location_own || !isUser();
+  fillDeviceLocation(d);
   $("device-meta").textContent = "type " + d.mapping_name + " · id " + d.key + " · seen since " + fmtTime(d.first_seen) + " · " + fmtRate(d.per_minute) + " records/min";
   $("device-msg").textContent = "";
   const box = $("device-widgets");
@@ -1148,12 +1159,11 @@ function widgetControls(spec) {
       ty.value = spec.mapping ? String(spec.mapping) : "";
     }).catch(() => {});
     ty.addEventListener("change", () => { if (+ty.value) spec.mapping = +ty.value; else delete spec.mapping; done(); });
-    const loc = document.createElement("input");
-    loc.placeholder = "location contains…";
-    loc.setAttribute("aria-label", "Location contains");
-    loc.maxLength = 200;
-    loc.value = spec.location || "";
-    loc.addEventListener("change", () => { if (loc.value.trim()) spec.location = loc.value.trim(); else delete spec.location; done(); });
+    const loc = document.createElement("select");
+    loc.setAttribute("aria-label", "Location");
+    fillLocationFilter(loc, [], spec.location || "");
+    api("GET", "devices").then((ds) => fillLocationFilter(loc, ds, spec.location || "")).catch(() => {});
+    loc.addEventListener("change", () => { if (loc.value) spec.location = loc.value; else delete spec.location; done(); });
     row.append(text("span", "Show", "muted small"), st, ty, loc);
     return row;
   }
@@ -1301,6 +1311,19 @@ $("device-offline").addEventListener("change", () => {
 });
 $("device-offline-reset").addEventListener("click", () => saveOffline(null));
 
+// fillDeviceLocation offers the device's own messages' location, then every
+// location devices' messages report (G5): picking one sets it by hand.
+function fillDeviceLocation(d) {
+  const sel = $("device-location");
+  const locs = sortedSet(devList.map((x) => x.location_payload).concat(d.location_payload, d.location_own ? d.location : ""));
+  const own = d.location_payload ? "From its messages: " + d.location_payload : "From its messages (none)";
+  sel.replaceChildren(new Option(own, ""), ...locs.map((l) => new Option(l)));
+  sel.value = d.location_own ? d.location : "";
+  sel.disabled = !isUser();
+  sel.title = d.location_own ? "set by hand" + (d.location_payload ? "; its messages say " + d.location_payload : "")
+    : d.location ? "from the device's messages" : "pick one of the locations devices' messages report, or give the device type a location field";
+}
+
 async function saveLocation(value) {
   const d = state.device;
   try {
@@ -1310,11 +1333,10 @@ async function saveLocation(value) {
     $("device-msg").textContent = value ? "location saved" : d.location ? "location back to the one from the messages" : "location cleared";
   } catch (e) {
     $("device-msg").textContent = "not saved: " + e.message;
-    $("device-location").value = d.location || "";
+    fillDeviceLocation(d);
   }
 }
-$("device-location").addEventListener("change", () => saveLocation($("device-location").value.trim() || null));
-$("device-location-reset").addEventListener("click", () => saveLocation(null));
+$("device-location").addEventListener("change", () => saveLocation($("device-location").value || null));
 
 // MQTT filter match, as on the server.
 function topicMatchesFilter(filter, topic) {

@@ -281,7 +281,8 @@ func (a *api) deviceFor(w http.ResponseWriter, r *http.Request) (Device, bool) {
 }
 
 // GET /api/devices?status=online|offline&mapping=<device type id>&location=<text>
-// (G2); location matches any part of the device's location, in any case.
+// (G2); location matches the whole location, in any case, and "-" picks
+// devices without one (G5).
 func (a *api) listDevices(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := DeviceFilter{Status: q.Get("status"), Location: q.Get("location")}

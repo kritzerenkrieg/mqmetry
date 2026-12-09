@@ -652,16 +652,20 @@ func TestDeviceLocationAndQuery(t *testing.T) {
 		}
 		t2 = itoa(ds[0].ID)
 	}
-	// Set by hand, it wins over the messages; cleared, the messages show again.
-	ann.want("PUT", "/api/devices/"+t2, `{"location":"Yard"}`, 200)
+	// Set by hand, it wins over the messages; cleared, the messages show
+	// again. Only a location some device's messages report may be set (G5).
+	ann.want("PUT", "/api/devices/"+t2, `{"location":"Yard"}`, 400)
+	ann.want("PUT", "/api/devices/"+t2, `{"location":"Hall A"}`, 200)
 	msg(thermo, "site/thermo", `{"id":"t-2","site":"Hall C","temp":22}`, now.Add(-15*time.Minute))
 	for q, want := range map[string]string{
-		"?status=online":                            "d-1@ t-1@Hall A",
-		"?status=offline":                           "t-2@Yard",
-		"?mapping=" + itoa(door.ID):                 "d-1@",
-		"?location=HALL":                            "t-1@Hall A",
-		"?location=yard&mapping=" + itoa(thermo.ID): "t-2@Yard",
-		"?status=online&location=yard":              "",
+		"?status=online":            "d-1@ t-1@Hall A",
+		"?status=offline":           "t-2@Hall A",
+		"?mapping=" + itoa(door.ID): "d-1@",
+		"?location=hall%20a":        "t-1@Hall A t-2@Hall A",
+		"?location=Hall":            "",
+		"?location=-":               "d-1@",
+		"?location=hall%20a&mapping=" + itoa(door.ID): "",
+		"?status=online&location=Hall%20A":            "t-1@Hall A",
 	} {
 		if got := names(ann, q); got != want {
 			t.Errorf("%s: %q, want %q", q, got, want)

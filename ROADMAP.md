@@ -141,6 +141,7 @@ Note: per the brief, open questions do not block milestones 1 and 2, so the B an
 - [x] Device id from a topic level, and status-only types (H1, H3). Done when: `TestDeviceIdFromTopicLevel` passes.
 - [x] Dialog: level picker, guessed level, wildcard filter and the topics it covers (H1, H2). Done when: a sensor and a gateway type on one wildcard filter are made in the dialog in a browser.
 - [x] Payloads list grouped per pattern (H4). Done when: in a browser, sensors under one type show as one row and unconfigured `<prefix>/<id>/state` topics as one `<prefix>/+/state` row.
+- [x] Location dropdowns (G5). Done when: `TestDeviceLocationAndQuery` passes with whole-location matching, `-` and the refusal of a location no message reports, and in a browser the filter, the widget and the device page offer only listed locations.
 - [x] No orphaned device types (H5). Done when: `TestNoOrphanDeviceTypes` passes, and in a browser an orphan type gets its own row, a shadowed copy is marked, and the dialog refuses both kinds of save.
 - [x] Update `ARCHITECTURE.md` to match what was built (H codes). Done when: sections match the code, and H codes are cited.
 

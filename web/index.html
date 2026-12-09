@@ -68,8 +68,7 @@
         <div class="dev-filter">
           <select id="devf-status" aria-label="Status"><option value="">Any status</option><option value="online">Online</option><option value="offline">Offline</option></select>
           <select id="devf-type" aria-label="Device type"><option value="">Any type</option></select>
-          <input id="devf-location" list="devf-locations" placeholder="Location contains…" aria-label="Location contains" maxlength="200">
-          <datalist id="devf-locations"></datalist>
+          <select id="devf-location" aria-label="Location"><option value="">Any location</option></select>
           <span id="devf-count" class="muted small"></span>
           <button id="devf-add" class="user-only" type="button" title="Add this list, with these filters, to the open dashboard">+ Dashboard</button>
         </div>
@@ -91,9 +90,8 @@
         <label class="check example-pick small user-only" title="How long the device may stay silent before it counts as offline">Offline after
           <input id="device-offline" type="number" min="10" step="10" class="num" aria-label="Offline after, seconds"> s
           <button id="device-offline-reset" type="button" hidden>use type default</button></label>
-        <label class="check example-pick small" title="Set here, it overrides the location the device's messages give">Location
-          <input id="device-location" maxlength="200" aria-label="Location">
-          <button id="device-location-reset" type="button" hidden>use the messages' location</button></label>
+        <label class="check example-pick small" title="Picked here, it overrides the location the device's messages give; only locations that devices' messages report can be picked">Location
+          <select id="device-location" aria-label="Location"></select></label>
         <button id="device-mapping" class="user-only">Edit device type</button>
         <span id="device-msg" class="muted small"></span>
       </div>

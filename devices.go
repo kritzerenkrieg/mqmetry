@@ -1061,11 +1061,19 @@ func (s *Store) migrateDevices() error {
 }
 
 // SetDeviceLocation sets a device's location by hand (G1); "" clears it, so
-// the location from its messages shows again.
+// the location from its messages shows again. Only locations that devices'
+// messages report may be picked, so names stay consistent (G5).
 func (s *Store) SetDeviceLocation(id int64, loc string) error {
 	loc = strings.TrimSpace(loc)
-	if len(loc) > 200 {
-		return badf("location must be at most 200 characters")
+	if loc != "" {
+		var one int
+		err := s.r.QueryRow(`SELECT 1 FROM devices WHERE payload_location=? LIMIT 1`, loc).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return badf("%q is not a location any device's messages report; pick one of those", loc)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	var v any
 	if loc != "" {
@@ -1532,7 +1540,7 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) (EventResult, err
 type DeviceFilter struct {
 	Status   string `json:"status,omitempty"`   // "", "online" or "offline"
 	Mapping  int64  `json:"mapping,omitempty"`  // device type; 0 = any
-	Location string `json:"location,omitempty"` // part of the location, any case; "" = any
+	Location string `json:"location,omitempty"` // the whole location, any case; "-" = none; "" = any
 }
 
 func (f DeviceFilter) validate() error {
@@ -1556,5 +1564,12 @@ func (f DeviceFilter) MatchPlace(d *Device) bool {
 	if f.Mapping != 0 && d.Mapping != f.Mapping {
 		return false
 	}
-	return f.Location == "" || strings.Contains(strings.ToLower(d.Location), strings.ToLower(strings.TrimSpace(f.Location)))
+	switch loc := strings.TrimSpace(f.Location); loc {
+	case "":
+		return true
+	case "-":
+		return d.Location == ""
+	default:
+		return strings.EqualFold(d.Location, loc)
+	}
 }
