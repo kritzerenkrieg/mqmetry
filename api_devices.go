@@ -153,7 +153,8 @@ func (a *api) previewMapping(w http.ResponseWriter, r *http.Request) {
 		out.Warning = tsErr.Error()
 	}
 	// Would this message reach the type being edited, or another one first?
-	if doc, ok := decodeJSON(p); ok {
+	// Only asked when the filter takes the topic at all.
+	if doc, ok := decodeJSON(p); ok && out.Matches {
 		out.Accepts = m.Spec.accepts(doc)
 		for _, other := range a.s.MappingsFor(in.Topic) {
 			if other.ID == in.ID || !other.Spec.accepts(doc) {
@@ -177,11 +178,24 @@ func (a *api) createMapping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := &Mapping{Name: in.Name, Filter: in.Filter, Spec: in.Spec}
+	if !filterFitsTopic(w, in) {
+		return
+	}
 	if err := a.s.SaveMapping(m, identOf(r)); err != nil {
 		a.failDev(w, "create mapping", err)
 		return
 	}
 	writeJSONCode(w, http.StatusCreated, m)
+}
+
+// filterFitsTopic refuses a type whose filter misses the topic it was made
+// from (the dialog sends it as topic), which would make it take nothing (H5).
+func filterFitsTopic(w http.ResponseWriter, in mappingIn) bool {
+	if in.Topic != "" && validFilter(in.Filter) && !topicMatches(in.Filter, in.Topic) {
+		jsonError(w, "the topic filter "+in.Filter+" does not match "+in.Topic+", the topic this device type is made from (+ stands for exactly one level, # for any number)", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func (a *api) mappingFor(w http.ResponseWriter, r *http.Request, edit bool) (*Mapping, bool) {
@@ -211,6 +225,9 @@ func (a *api) updateMapping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := &Mapping{ID: old.ID, Name: in.Name, Filter: in.Filter, Spec: in.Spec, Owner: old.Owner, OwnerID: old.OwnerID}
+	if !filterFitsTopic(w, in) {
+		return
+	}
 	if err := a.s.SaveMapping(m, identOf(r)); err != nil {
 		a.failDev(w, "update mapping", err)
 		return

@@ -747,3 +747,31 @@ func TestDeviceIdFromTopicLevel(t *testing.T) {
 		t.Errorf("short topic gave %v", evs)
 	}
 }
+
+// Device types that could never get a message are refused, and the
+// samples say which type takes each topic's messages (H5).
+func TestNoOrphanDeviceTypes(t *testing.T) {
+	s := openTest(t)
+	s.RecordSample("hub/A1/state", []byte(`{"battery":1,"seen":"x"}`), time.Now().UnixMilli())
+	h := NewAPI(s, NewHub(), false)
+	c := &client{t: t, h: h}
+	spec := `{"device_level":2,"measures":["battery"]}`
+	// + is one level: hub/+ cannot match hub/A1/state.
+	c.want("POST", "/api/mappings", `{"name":"a","filter":"hub/+","topic":"hub/A1/state","spec":`+spec+`}`, 400)
+	rec := c.want("POST", "/api/mappings", `{"name":"a","filter":"hub/+/state","topic":"hub/A1/state","spec":`+spec+`}`, 201)
+	var first Mapping
+	json.Unmarshal(rec.Body.Bytes(), &first)
+	// A copy of its filter and conditions would take nothing.
+	c.want("POST", "/api/mappings", `{"name":"b","filter":"hub/+/state","topic":"hub/A1/state","spec":`+spec+`}`, 400)
+	// With a condition it is a different type: tried first, it takes the message.
+	rec = c.want("POST", "/api/mappings", `{"name":"b","filter":"hub/+/state","topic":"hub/A1/state","spec":{"device_level":2,"measures":["battery"],"when":[{"path":"seen"}]}}`, 201)
+	var second Mapping
+	json.Unmarshal(rec.Body.Bytes(), &second)
+	// Editing the first keeps working.
+	c.want("PUT", "/api/mappings/"+itoa(first.ID), `{"name":"a2","filter":"hub/+/state","topic":"hub/A1/state","spec":`+spec+`}`, 200)
+	for _, si := range s.Samples() {
+		if si.Topic == "hub/A1/state" && (fmt.Sprint(si.Mappings) != fmt.Sprint([]int64{second.ID, first.ID}) || fmt.Sprint(si.Takers) != fmt.Sprint([]int64{second.ID})) {
+			t.Errorf("mappings %v takers %v", si.Mappings, si.Takers)
+		}
+	}
+}

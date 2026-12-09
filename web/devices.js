@@ -516,7 +516,7 @@ async function renderPayloads() {
   const [samples, mappings] = await Promise.all([api("GET", "samples"), api("GET", "mappings")]);
   const byID = new Map(mappings.map((m) => [m.id, m]));
   const rows = samples.filter((s) => s.structured || s.mappings.length);
-  if (!rows.length) {
+  if (!rows.length && !mappings.length) {
     tbl.append(text("caption", "No messages with records or text seen yet."));
     return;
   }
@@ -562,12 +562,33 @@ async function renderPayloads() {
     for (const m of g.types.values()) {
       const t = g.topics.find((x) => x.mappings.includes(m.id)) || newest;
       const b = button(m.name, () => openMapping(t.topic, m));
-      b.title = "Edit device type " + m.name + (m.spec.when.length ? " (" + m.spec.when.map(condText).join(", ") + ")" : "");
+      b.title = "Edit device type " + m.name + " (" + m.filter + ")" + (m.spec.when.length ? " when " + m.spec.when.map(condText).join(", ") : "");
+      // Listed here but taking none of these messages: another type gets them first (H5).
+      if (!g.topics.some((x) => x.takers.includes(m.id))) {
+        b.classList.add("unused");
+        b.textContent = m.name + " · takes nothing";
+        b.title += ". It takes none of these messages: another device type gets them first. Delete it, or give it conditions.";
+      }
       kinds.append(b, " ");
     }
     const act = document.createElement("td");
     act.append(button(g.types.size ? "+ Device type" : "Configure as device", () => openMapping(newest.topic, null), g.types.size ? "" : "primary"));
     tr.append(pat, text("td", fmtAge(newest.ts) + " ago"), kinds, act);
+    tbl.append(tr);
+  }
+  // Device types whose filter matches no topic seen: listed so they can be
+  // fixed or deleted, as nothing else leads to them (H5).
+  const used = new Set(samples.flatMap((s) => s.mappings));
+  for (const m of mappings.filter((x) => !used.has(x.id))) {
+    const tr = document.createElement("tr");
+    const pat = document.createElement("td");
+    pat.append(text("span", m.filter, "key"), text("span", " · no topic seen matches", "muted small"));
+    const kinds = document.createElement("td");
+    const b = button(m.name + " · takes nothing", () => openMapping(m.filter, m));
+    b.classList.add("unused");
+    b.title = "No topic seen matches " + m.filter + " (+ is exactly one level, # any number). Edit its filter, or delete it.";
+    kinds.append(b);
+    tr.append(pat, text("td", "–"), kinds, document.createElement("td"));
     tbl.append(tr);
   }
   refreshPayloadHint();
@@ -908,12 +929,13 @@ async function preview() {
   const spec = specFromRoles();
   try {
     const out = await api("POST", "mappings/preview", { id: map.mapping ? map.mapping.id : 0, name: $("map-name").value || "preview", filter: $("map-filter").value.trim(), spec, topic: map.topic, example: map.example });
+    map.lastPreview = out;
     const bits = [];
     bits.push(out.records.length + " record" + (out.records.length === 1 ? "" : "s") + " from this message");
     if (!out.records.length && out.devices.length) bits.push("messages like this only mark the device as seen");
     if (out.devices.length) bits.push("device " + out.devices.join(", "));
     if (!out.matches) bits.push("⚠ the topic filter does not match " + map.topic);
-    if (!out.accepts) bits.push("this message does not meet the conditions, so it is not this device type");
+    if (out.matches && !out.accepts) bits.push("this message does not meet the conditions, so it is not this device type");
     else if (out.taken) bits.push("⚠ device type “" + out.taken + "” takes this message first; add conditions to tell them apart");
     if (out.warning) bits.push("⚠ " + out.warning);
     note.textContent = bits.join(" · ");
@@ -998,6 +1020,7 @@ async function openMapping(topic, mapping) {
   const editable = canEditMapping(mapping);
   $("map-name").value = mapping ? mapping.name : (topic.split("/").filter(Boolean).slice(0, 1)[0] || topic);
   map.filterAuto = !mapping;
+  map.lastPreview = null;
   $("map-filter").value = mapping ? mapping.filter : map.level ? levelFilter(topic, map.level) : topic;
   try { map.seen = (await api("GET", "samples")).map((x) => x.topic); } catch { map.seen = []; }
   renderLevel();
@@ -1036,6 +1059,19 @@ $("map-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const spec = specFromRoles();
   const body = { name: $("map-name").value.trim(), filter: $("map-filter").value.trim(), spec };
+  // The server checks the filter against the topic this type is made from (H5).
+  if (!/[+#]/.test(map.topic)) body.topic = map.topic;
+  const pv = map.lastPreview;
+  if (body.topic && !topicMatchesFilter(body.filter, body.topic)) {
+    $("map-err").textContent = "Not saved: the topic filter " + body.filter + " does not match " + body.topic +
+      ", the topic this device type is made from, so it would get none of its messages. + stands for exactly one level, # for any number.";
+    return;
+  }
+  if (pv && pv.accepts && pv.taken) {
+    $("map-err").textContent = "Not saved: device type “" + pv.taken + "” takes this message first, so this one would get none of it. " +
+      "Add a condition here that tells them apart, or edit that type instead.";
+    return;
+  }
   const msg = "Save this device type?\n\nFrom now on, messages on " + body.filter + (spec.when.length ? " where " + spec.when.map(condText).join(" and ") : "") +
     " are stored as device records, for everyone. " +
     "They stop adding to the old flattened series, and past messages are not converted (only the last message is kept).";

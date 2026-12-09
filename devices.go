@@ -258,25 +258,37 @@ type SampleInfo struct {
 	TS         int64   `json:"ts"`         // newest message
 	Shapes     int     `json:"shapes"`     // kinds of message seen
 	Structured bool    `json:"structured"` // some kind has records or text: a candidate for a mapping
+	// Takers are the device types that take at least one kept kind of
+	// message here; a type in Mappings but not here gets none of them (H5).
+	Takers []int64 `json:"takers"`
 }
 
 func (s *Store) Samples() []SampleInfo {
 	b := &s.samples
 	b.mu.Lock()
 	out := make([]SampleInfo, 0, len(b.m))
+	payloads := make([][][]byte, 0, len(b.m))
 	for t, list := range b.m {
 		si := SampleInfo{Topic: t, Shapes: len(list)}
+		var ps [][]byte
 		for _, x := range list {
 			si.TS = max(si.TS, x.ts)
 			si.Structured = si.Structured || structured(x.payload)
+			ps = append(ps, x.payload)
 		}
 		out = append(out, si)
+		payloads = append(payloads, ps)
 	}
 	b.mu.Unlock()
 	for i := range out {
-		out[i].Mappings = []int64{}
+		out[i].Mappings, out[i].Takers = []int64{}, []int64{}
 		for _, m := range s.MappingsFor(out[i].Topic) {
 			out[i].Mappings = append(out[i].Mappings, m.ID)
+		}
+		for _, p := range payloads[i] {
+			if m, _ := s.MappingForMessage(out[i].Topic, p); m != nil && !slices.Contains(out[i].Takers, m.ID) {
+				out[i].Takers = append(out[i].Takers, m.ID)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Topic < out[j].Topic })
@@ -794,6 +806,16 @@ func (s *Store) Mapping(id int64) (*Mapping, error) {
 func (s *Store) SaveMapping(m *Mapping, owner Ident) error {
 	if err := m.validate(); err != nil {
 		return err
+	}
+	// A copy of another type's filter and conditions would never get a
+	// message: the older one takes them all (H5).
+	when, _ := json.Marshal(m.Spec.When)
+	for _, o := range s.Mappings() {
+		ow, _ := json.Marshal(o.Spec.When)
+		if o.ID != m.ID && o.Filter == m.Filter && string(ow) == string(when) {
+			return badf("device type %q (id %d) has the same filter %s and the same conditions, and only the older of the two ever gets a message; delete one, or give them conditions that tell them apart",
+				o.Name, o.ID, o.Filter)
+		}
 	}
 	spec, _ := json.Marshal(m.Spec)
 	m.Updated = time.Now().UnixMilli()
