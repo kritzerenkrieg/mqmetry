@@ -543,12 +543,14 @@ async function renderPayloads() {
     const newest = g.topics[0];
     const tr = document.createElement("tr");
     const pat = document.createElement("td");
-    if (g.topics.length === 1) {
+    // A row names its pattern, even with one topic so far; a topic shows
+    // as itself only when it is its own pattern.
+    if (g.pattern === newest.topic && g.topics.length === 1) {
       pat.textContent = newest.topic + (newest.shapes > 1 ? " (" + newest.shapes + " kinds of message)" : "");
     } else {
       const det = document.createElement("details");
       const sum = document.createElement("summary");
-      sum.append(text("span", g.pattern, "key"), text("span", " · " + g.topics.length + " topics", "muted small"));
+      sum.append(text("span", g.pattern, "key"), text("span", " · " + g.topics.length + (g.topics.length === 1 ? " topic" : " topics"), "muted small"));
       const ul = document.createElement("ul");
       ul.className = "topic-list small";
       for (const t of g.topics) ul.append(text("li", t.topic + " · " + fmtAge(t.ts) + " ago"));
