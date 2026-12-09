@@ -521,22 +521,51 @@ async function renderPayloads() {
     return;
   }
   const hr = document.createElement("tr");
-  hr.append(text("th", "Topic"), text("th", "Last message"), text("th", "Device types"), text("th", ""));
+  hr.append(text("th", "Topics"), text("th", "Last message"), text("th", "Device types"), text("th", ""));
   tbl.append(hr);
-  rows.sort((a, b) => (!!a.mappings.length - !!b.mappings.length) || a.topic.localeCompare(b.topic));
+  // One row per pattern, not per topic (H4): topics a device type takes are
+  // grouped by the filters of their types; the rest by the filter the dialog
+  // would propose (the id level as +), or alone when no level looks like an id.
+  const groups = new Map();
   for (const s of rows) {
     const types = s.mappings.map((id) => byID.get(id)).filter(Boolean);
+    let key;
+    if (types.length) key = "t:" + [...new Set(types.map((m) => m.filter))].sort().join(" · ");
+    else { const lv = guessLevel(s.topic); key = "u:" + (lv ? levelFilter(s.topic, lv) : s.topic); }
+    if (!groups.has(key)) groups.set(key, { pattern: key.slice(2), types: new Map(), topics: [] });
+    const g = groups.get(key);
+    g.topics.push(s);
+    for (const m of types) g.types.set(m.id, m);
+  }
+  const list = [...groups.values()].sort((a, b) => (!!a.types.size - !!b.types.size) || a.pattern.localeCompare(b.pattern));
+  for (const g of list) {
+    g.topics.sort((a, b) => b.ts - a.ts);
+    const newest = g.topics[0];
     const tr = document.createElement("tr");
+    const pat = document.createElement("td");
+    if (g.topics.length === 1) {
+      pat.textContent = newest.topic + (newest.shapes > 1 ? " (" + newest.shapes + " kinds of message)" : "");
+    } else {
+      const det = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.append(text("span", g.pattern, "key"), text("span", " · " + g.topics.length + " topics", "muted small"));
+      const ul = document.createElement("ul");
+      ul.className = "topic-list small";
+      for (const t of g.topics) ul.append(text("li", t.topic + " · " + fmtAge(t.ts) + " ago"));
+      det.append(sum, ul);
+      pat.append(det);
+    }
     const kinds = document.createElement("td");
-    if (!types.length) kinds.textContent = "–";
-    for (const m of types) {
-      const b = button(m.name, () => openMapping(s.topic, m));
+    if (!g.types.size) kinds.textContent = "–";
+    for (const m of g.types.values()) {
+      const t = g.topics.find((x) => x.mappings.includes(m.id)) || newest;
+      const b = button(m.name, () => openMapping(t.topic, m));
       b.title = "Edit device type " + m.name + (m.spec.when.length ? " (" + m.spec.when.map(condText).join(", ") + ")" : "");
       kinds.append(b, " ");
     }
     const act = document.createElement("td");
-    act.append(button(types.length ? "+ Device type" : "Configure as device", () => openMapping(s.topic, null), types.length ? "" : "primary"));
-    tr.append(text("td", s.topic + (s.shapes > 1 ? " (" + s.shapes + " kinds of message)" : "")), text("td", fmtAge(s.ts) + " ago"), kinds, act);
+    act.append(button(g.types.size ? "+ Device type" : "Configure as device", () => openMapping(newest.topic, null), g.types.size ? "" : "primary"));
+    tr.append(pat, text("td", fmtAge(newest.ts) + " ago"), kinds, act);
     tbl.append(tr);
   }
   refreshPayloadHint();

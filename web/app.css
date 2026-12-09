@@ -133,6 +133,7 @@ table.list td.num, table.list th.num { text-align: right; }
 /* On dashboards packRows (app.js) sets each card's span. */
 .grid .card.wide { grid-column: span 2; }
 @media (max-width: 900px) { .grid .card.wide { grid-column: auto; } }
+.topic-list { margin: 4px 0 0; padding-left: 18px; max-height: 160px; overflow: auto; }
 .dev-filter { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 8px; }
 .dev-filter input { min-width: 12em; }
 #devf-add { margin-left: auto; }
