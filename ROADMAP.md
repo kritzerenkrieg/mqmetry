@@ -4,7 +4,7 @@ Planned work, in order. `DECISIONS.md` overrules this file wherever they disagre
 
 ```mermaid
 flowchart LR
-    A["Phase A<br/>Decisions and spikes"] --> B["Phase B<br/>Ingest and store"] --> C["Phase C<br/>HTTP API"] --> D["Phase D<br/>Rollups, retention, service"] --> E["Phase E<br/>Chart page"] --> F["Phase F<br/>Devices and payload mapping"] --> R
+    A["Phase A<br/>Decisions and spikes"] --> B["Phase B<br/>Ingest and store"] --> C["Phase C<br/>HTTP API"] --> D["Phase D<br/>Rollups, retention, service"] --> E["Phase E<br/>Chart page"] --> F["Phase F<br/>Devices and payload mapping"] --> G["Phase G<br/>Device query"] --> H["Phase H<br/>Devices named by their topic"] --> R
     subgraph R["Cycle"]
         direction LR
         Fe["Feature"] --> M["Maintenance"] --> Fe
@@ -119,6 +119,28 @@ Note: per the brief, open questions do not block milestones 1 and 2, so the B an
 - [x] Device list and device page (F5). Done when: the list shows last seen and online/offline, and a device page shows its widgets.
 - [x] Widgets: stat tile, bar by label, records table, gauge and status (F6). Done when: each renders on synthetic data in light and dark, and can be added to a dashboard.
 - [x] Update `ARCHITECTURE.md` to match what was built (F codes). Done when: diagram and sections B to J match the code, and F codes are cited.
+
+## Phase G: Device query
+
+**Goal:** find devices by status, type and location, on the Devices page, over the API and in a dashboard widget.
+**Exit:** a location from the messages or set by hand narrows the device list, and a public device-list widget shows offline devices to guests as they go offline.
+**Out of scope:** maps and coordinates; a location is text.
+
+- [x] Location from a device type's field, overridden by hand (G1). Done when: `TestDeviceLocationAndQuery` passes and the device page sets and clears a location in a browser.
+- [x] `GET /api/devices` filters and the Devices page filter row (G2). Done when: `TestDeviceLocationAndQuery` passes and the filters combine in a browser.
+- [x] Device-list widget, and what guests may see through it (G3). Done when: `TestDeviceLocationAndQuery` passes and the widget is added from the Devices page and edited on a dashboard in a browser.
+- [x] Device widgets reload in live mode (G4). Done when: a status widget turns offline without a page reload.
+- [x] Update `ARCHITECTURE.md` to match what was built (G codes). Done when: sections match the code, and G codes are cited.
+
+## Phase H: Devices named by their topic
+
+**Goal:** topics whose messages carry no device id, such as `<prefix>/<id>/state`, become devices like any other.
+**Exit:** sensors and gateways under one wildcard filter, told apart by their payload, each show up as a device named by its topic level, including sensors whose messages hold nothing to chart.
+**Out of scope:** taking part of a level (a pattern inside `gw_sensor_<id>`).
+
+- [x] Device id from a topic level, and status-only types (H1, H3). Done when: `TestDeviceIdFromTopicLevel` passes.
+- [x] Dialog: level picker, guessed level, wildcard filter and the topics it covers (H1, H2). Done when: a sensor and a gateway type on one wildcard filter are made in the dialog in a browser.
+- [x] Update `ARCHITECTURE.md` to match what was built (H codes). Done when: sections match the code, and H codes are cited.
 
 ## Cycle: feature and maintenance
 

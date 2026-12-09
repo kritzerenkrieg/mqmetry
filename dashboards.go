@@ -35,6 +35,8 @@ type Chart struct {
 	Group   string   `json:"group,omitempty"`   // label to split by (bar; line with a device)
 	Min     *float64 `json:"min,omitempty"`     // gauge scale
 	Max     *float64 `json:"max,omitempty"`
+	// A "devices" widget lists the devices this filter picks (G3).
+	DeviceFilter
 	// Resolved lists the stored topics the chart shows: its names, and every
 	// known topic its filters match. Filled in responses only, never stored.
 	Resolved []string `json:"resolved,omitempty"`
@@ -275,6 +277,7 @@ func (s *Store) loadPublicFilters() error {
 	defer rows.Close()
 	var fs []string
 	devs := map[int64]bool{}
+	var dfs []DeviceFilter
 	for rows.Next() {
 		var spec string
 		if err := rows.Scan(&spec); err != nil {
@@ -289,6 +292,9 @@ func (s *Store) loadPublicFilters() error {
 			if c.Device != 0 {
 				devs[c.Device] = true
 			}
+			if c.Type == "devices" {
+				dfs = append(dfs, c.DeviceFilter)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -297,6 +303,7 @@ func (s *Store) loadPublicFilters() error {
 	s.mu.Lock()
 	s.public = fs
 	s.publicDevices = devs
+	s.publicDevFilters = dfs
 	s.mu.Unlock()
 	return nil
 }
@@ -313,14 +320,23 @@ func (s *Store) PublicAllowed(topic string) bool {
 	return false
 }
 
-// PublicDevice reports whether a device has a widget on a public dashboard.
-func (s *Store) PublicDevice(id int64) bool {
+// PublicDevice reports whether a device has a widget on a public dashboard,
+// or is one a device-list widget there can show (G3); guests see only those.
+func (s *Store) PublicDevice(d *Device) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.publicDevices[id]
+	if s.publicDevices[d.ID] {
+		return true
+	}
+	for _, f := range s.publicDevFilters {
+		if f.MatchPlace(d) {
+			return true
+		}
+	}
+	return false
 }
 
-var widgetTypes = map[string]bool{"line": true, "stat": true, "gauge": true, "bar": true, "table": true, "status": true}
+var widgetTypes = map[string]bool{"line": true, "stat": true, "gauge": true, "bar": true, "table": true, "status": true, "devices": true}
 
 func (c *Chart) validate() error {
 	if len(c.Title) > 100 {
@@ -339,6 +355,15 @@ func (c *Chart) validate() error {
 		if !validFilter(t) {
 			return fmt.Errorf("bad topic or filter %q", t)
 		}
+	}
+	if c.Type == "devices" {
+		if c.Device != 0 || len(c.Topics) > 0 {
+			return fmt.Errorf("a devices widget takes a filter, not a device or topics")
+		}
+		return c.DeviceFilter.validate()
+	}
+	if c.DeviceFilter != (DeviceFilter{}) {
+		return fmt.Errorf("only a devices widget takes status, mapping or location")
 	}
 	if c.Device != 0 && len(c.Topics) > 0 {
 		return fmt.Errorf("give topics or a device, not both")

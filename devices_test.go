@@ -65,7 +65,9 @@ func TestExtractCameraPayload(t *testing.T) {
 		func(m *Mapping) { m.Spec.Zone = "Mars/Olympus" },
 		func(m *Mapping) { m.Spec.Measures = []string{"other[].x"} },
 		func(m *Mapping) { m.Filter = "a/#/b" },
-		func(m *Mapping) { m.Spec.Labels, m.Spec.Measures = nil, nil },
+		func(m *Mapping) { m.Spec.DeviceLevel = 2 },                                     // both a field and a level
+		func(m *Mapping) { m.Spec.Device, m.Spec.DeviceLevel = "", 3 },                  // camera/events has 2 levels
+		func(m *Mapping) { m.Filter, m.Spec.Device, m.Spec.DeviceLevel = "a/#", "", 3 }, // under #
 	} {
 		m := camMapping()
 		bad(m)
@@ -590,5 +592,158 @@ func TestDeviceTypesOnOneTopic(t *testing.T) {
 	rec := c.want("GET", "/api/samples", "", 200)
 	if !strings.Contains(rec.Body.String(), `"mappings":[`+itoa(cam.ID)+`,`+itoa(counter.ID)+`,`+itoa(other.ID)+`]`) {
 		t.Errorf("samples list device types in try order: %s", rec.Body)
+	}
+}
+
+func TestDeviceLocationAndQuery(t *testing.T) {
+	s := openTest(t)
+	admin := Ident{Role: roleAdmin}
+	thermo := &Mapping{Name: "thermo", Filter: "site/thermo", Spec: MapSpec{Device: "id", Location: "site", Measures: []string{"temp"}, OfflineAfter: 300}}
+	door := &Mapping{Name: "door", Filter: "site/door", Spec: MapSpec{Device: "id", Labels: []string{"state"}}}
+	for _, m := range []*Mapping{thermo, door} {
+		if err := s.SaveMapping(m, admin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad := &Mapping{Name: "bad", Filter: "x", Spec: MapSpec{Device: "id", Location: "id", Measures: []string{"temp"}}}
+	if err := s.SaveMapping(bad, admin); err == nil {
+		t.Error("accepted one field as both device and location")
+	}
+	now := time.Now()
+	msg := func(m *Mapping, topic, payload string, at time.Time) {
+		evs, err := m.Extract(topic, []byte(payload), at.UnixMilli())
+		if err != nil || len(evs) != 1 {
+			t.Fatalf("extract %s: %v %v", payload, evs, err)
+		}
+		writeEvs(t, s, evs)
+	}
+	msg(thermo, "site/thermo", `{"id":"t-1","site":"Hall A","temp":20}`, now.Add(-time.Minute))
+	msg(thermo, "site/thermo", `{"id":"t-2","site":"Hall B","temp":21}`, now.Add(-30*time.Minute))
+	msg(thermo, "site/thermo", `{"id":"t-2","temp":22}`, now.Add(-20*time.Minute)) // no site: keeps Hall B
+	msg(door, "site/door", `{"id":"d-1","state":"open"}`, now)
+
+	h := NewAPI(s, NewHub(), true)
+	if err := s.CreateUser("ann", "admin", "ann password", false); err != nil {
+		t.Fatal(err)
+	}
+	ann := &client{t: t, h: h}
+	ann.want("POST", "/api/login", `{"user":"ann","password":"ann password"}`, 200)
+	guest := &client{t: t, h: h}
+	names := func(c *client, q string) string {
+		rec := c.want("GET", "/api/devices"+q, "", 200)
+		var ds []Device
+		json.Unmarshal(rec.Body.Bytes(), &ds)
+		var out []string
+		for _, d := range ds {
+			out = append(out, d.Key+"@"+d.Location)
+		}
+		return strings.Join(out, " ")
+	}
+	if got := names(ann, ""); got != "d-1@ t-1@Hall A t-2@Hall B" {
+		t.Fatalf("all devices: %q", got)
+	}
+	var t2 string
+	{
+		rec := ann.want("GET", "/api/devices?location=hall%20b", "", 200)
+		var ds []Device
+		json.Unmarshal(rec.Body.Bytes(), &ds)
+		if len(ds) != 1 || ds[0].LocationOwn || ds[0].LocationPayload != "Hall B" {
+			t.Fatalf("by location: %s", rec.Body)
+		}
+		t2 = itoa(ds[0].ID)
+	}
+	// Set by hand, it wins over the messages; cleared, the messages show again.
+	ann.want("PUT", "/api/devices/"+t2, `{"location":"Yard"}`, 200)
+	msg(thermo, "site/thermo", `{"id":"t-2","site":"Hall C","temp":22}`, now.Add(-15*time.Minute))
+	for q, want := range map[string]string{
+		"?status=online":                            "d-1@ t-1@Hall A",
+		"?status=offline":                           "t-2@Yard",
+		"?mapping=" + itoa(door.ID):                 "d-1@",
+		"?location=HALL":                            "t-1@Hall A",
+		"?location=yard&mapping=" + itoa(thermo.ID): "t-2@Yard",
+		"?status=online&location=yard":              "",
+	} {
+		if got := names(ann, q); got != want {
+			t.Errorf("%s: %q, want %q", q, got, want)
+		}
+	}
+	ann.want("GET", "/api/devices?status=asleep", "", 400)
+	ann.want("GET", "/api/devices?mapping=x", "", 400)
+	ann.want("PUT", "/api/devices/"+t2, `{"location":null}`, 200)
+	if got := names(ann, "?location=hall%20c"); got != "t-2@Hall C" {
+		t.Errorf("after clearing: %q", got)
+	}
+
+	// Guests see what a public device-list widget can show, whatever its
+	// status filter: here every thermometer, never the door.
+	if got := names(guest, ""); got != "" {
+		t.Errorf("guest before: %q", got)
+	}
+	ann.want("POST", "/api/dashboards", `{"name":"bad","charts":[{"type":"devices","device":1}]}`, 400)
+	ann.want("POST", "/api/dashboards", `{"name":"bad","charts":[{"type":"devices","status":"asleep"}]}`, 400)
+	ann.want("POST", "/api/dashboards", `{"name":"bad","charts":[{"topics":["a"],"location":"x"}]}`, 400)
+	ann.want("POST", "/api/dashboards", `{"name":"halls","public":true,"charts":[{"type":"devices","status":"offline","mapping":`+itoa(thermo.ID)+`}]}`, 201)
+	if got := names(guest, ""); got != "t-1@Hall A t-2@Hall C" {
+		t.Errorf("guest: %q", got)
+	}
+	if got := names(guest, "?status=offline"); got != "t-2@Hall C" {
+		t.Errorf("guest offline: %q", got)
+	}
+	ann.want("GET", "/api/devices/"+t2, "", 200)
+	if ds, _ := s.Devices(context.Background(), nil); len(ds) == 3 {
+		guest.want("GET", "/api/devices/"+itoa(ds[0].ID), "", 404) // d-1, the door
+	}
+}
+
+// Ids in the topic, and a type with nothing to chart (H1, H3).
+func TestDeviceIdFromTopicLevel(t *testing.T) {
+	s := openTest(t)
+	admin := Ident{Role: roleAdmin}
+	// Gateways and sensors share the filter; the payload tells them apart.
+	sensor := &Mapping{Name: "sensor", Filter: "hub/data/+", Spec: MapSpec{DeviceLevel: 3, Time: "timestamp",
+		When: []Condition{{Path: "data"}}}}
+	gw := &Mapping{Name: "gateway", Filter: "hub/data/+", Spec: MapSpec{DeviceLevel: 3, Labels: []string{"fw_version"},
+		When: []Condition{{Path: "nodes"}}}}
+	plain := &Mapping{Name: "state", Filter: "sensors/+/state", Spec: MapSpec{DeviceLevel: 2, Measures: []string{"battery"}}}
+	for _, m := range []*Mapping{sensor, gw, plain} {
+		if err := s.SaveMapping(m, admin); err != nil {
+			t.Fatalf("%s: %v", m.Name, err)
+		}
+	}
+	now := time.Now()
+	ts := now.Add(-time.Minute).UTC().Format("2006-01-02T15:04:05-0700")
+	for _, msg := range []struct{ topic, payload string }{
+		{"hub/data/GW1_sensor_AB12", `{"timestamp":"` + ts + `","data":"00FF00FF"}`},
+		{"hub/data/GW1_gateway_GW1", `{"timestamp":"` + ts + `","fw_version":"v2.0.0","nodes":["AB12"]}`},
+		{"sensors/A1B2C3/state", `{"battery":100}`},
+		{"sensors/A1B2C3/state", `{"battery":99}`},
+	} {
+		mp, _ := s.MappingForMessage(msg.topic, []byte(msg.payload))
+		if mp == nil {
+			t.Fatalf("no type for %s", msg.topic)
+		}
+		evs, err := mp.Extract(msg.topic, []byte(msg.payload), now.UnixMilli())
+		if err != nil || len(evs) != 1 {
+			t.Fatalf("%s: %v %v", msg.topic, evs, err)
+		}
+		writeEvs(t, s, evs)
+	}
+	ds, _ := s.Devices(context.Background(), nil)
+	got := map[string]string{}
+	for _, d := range ds {
+		got[d.Key] = d.MappingName
+	}
+	want := map[string]string{"GW1_sensor_AB12": "sensor", "GW1_gateway_GW1": "gateway", "A1B2C3": "state"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("devices %v, want %v", got, want)
+	}
+	for _, d := range ds {
+		if d.Key == "GW1_sensor_AB12" && (!d.Online || d.PerMinute == 0) {
+			t.Errorf("status-only sensor: %+v", d)
+		}
+	}
+	// A topic too short for the level names no device.
+	if evs, _ := plain.Extract("ha", []byte(`{"battery":1}`), now.UnixMilli()); len(evs) != 0 {
+		t.Errorf("short topic gave %v", evs)
 	}
 }

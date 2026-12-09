@@ -252,11 +252,10 @@ func (a *api) deviceFor(w http.ResponseWriter, r *http.Request) (Device, bool) {
 	if !ok {
 		return Device{}, false
 	}
-	if identOf(r).Role == roleGuest && !a.s.PublicDevice(id) {
-		jsonError(w, errNoDevice.Error(), http.StatusNotFound)
-		return Device{}, false
-	}
 	d, err := a.s.Device(r.Context(), id)
+	if err == nil && identOf(r).Role == roleGuest && !a.s.PublicDevice(&d) {
+		err = errNoDevice
+	}
 	if err != nil {
 		a.failDev(w, "get device", err)
 		return Device{}, false
@@ -264,22 +263,36 @@ func (a *api) deviceFor(w http.ResponseWriter, r *http.Request) (Device, bool) {
 	return d, true
 }
 
+// GET /api/devices?status=online|offline&mapping=<device type id>&location=<text>
+// (G2); location matches any part of the device's location, in any case.
 func (a *api) listDevices(w http.ResponseWriter, r *http.Request) {
-	var only map[int64]bool
-	if identOf(r).Role == roleGuest {
-		only = map[int64]bool{}
-		a.s.mu.RLock()
-		for id := range a.s.publicDevices {
-			only[id] = true
+	q := r.URL.Query()
+	f := DeviceFilter{Status: q.Get("status"), Location: q.Get("location")}
+	if v := q.Get("mapping"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			jsonError(w, "mapping must be a device type id", http.StatusBadRequest)
+			return
 		}
-		a.s.mu.RUnlock()
+		f.Mapping = n
 	}
-	ds, err := a.s.Devices(r.Context(), only)
+	if err := f.validate(); err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ds, err := a.s.Devices(r.Context(), nil)
 	if err != nil {
 		a.fail(w, "list devices", err)
 		return
 	}
-	writeJSON(w, ds)
+	guest := identOf(r).Role == roleGuest
+	out := ds[:0]
+	for i := range ds {
+		if f.Match(&ds[i]) && (!guest || a.s.PublicDevice(&ds[i])) {
+			out = append(out, ds[i])
+		}
+	}
+	writeJSON(w, out)
 }
 
 func (a *api) getDevice(w http.ResponseWriter, r *http.Request) {
@@ -303,6 +316,7 @@ func (a *api) renameDevice(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Name         *string         `json:"name"`
 		OfflineAfter json.RawMessage `json:"offline_after"`
+		Location     json.RawMessage `json:"location"` // text, or null/"" to clear (G1)
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -318,9 +332,26 @@ func (a *api) renameDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		offline = &v
 	}
-	if in.Name == nil && offline == nil {
-		jsonError(w, "give name or offline_after", http.StatusBadRequest)
+	var loc *string
+	if len(in.Location) > 0 {
+		var v string
+		if string(in.Location) != "null" {
+			if err := json.Unmarshal(in.Location, &v); err != nil {
+				jsonError(w, "location must be text, or null to clear it", http.StatusBadRequest)
+				return
+			}
+		}
+		loc = &v
+	}
+	if in.Name == nil && offline == nil && loc == nil {
+		jsonError(w, "give name, offline_after or location", http.StatusBadRequest)
 		return
+	}
+	if loc != nil {
+		if err := a.s.SetDeviceLocation(d.ID, *loc); err != nil {
+			a.failDev(w, "update device", err)
+			return
+		}
 	}
 	if in.Name != nil {
 		if err := a.s.RenameDevice(d.ID, *in.Name); err != nil {

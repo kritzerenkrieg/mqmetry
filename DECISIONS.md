@@ -20,6 +20,8 @@ A phase starts only when its rows are Decided. The user's brief (2026-12-08) is 
 | D | Phase D: Rollups, retention, service (milestone 4) |
 | E | Phase E: Chart page (milestone 3) |
 | F | Phase F: Devices and payload mapping |
+| G | Phase G: Device query |
+| H | Phase H: Devices named by their topic |
 
 | Code | Topic | Status | Decision / Question |
 |---|---|---|---|
@@ -85,3 +87,10 @@ A phase starts only when its rows are Decided. The user's brief (2026-12-08) is 
 | F9 | Event retention and aggregates | Decided | Events kept 90 days by default (a setting, A11). Per-hour aggregates by device and label (count, and n/sum/min/max per measure) kept forever; queries over ranges older than the events' retention use them. |
 | F10 | Several device types on one topic | Decided | A device type may carry conditions on fields of the message outside the records list: equal to one of a few values, or just present. A message goes to the first type whose conditions all hold, types with conditions tried before types without (then by age), so a catch-all type never hides the others. The dialog adds conditions, opens a new type on a message no existing type takes, and its preview says when another type takes the message first. |
 | F11 | Messages no device type takes | Decided | Not a case to design for: device types are set up so that every kind of message on the topic is given its type. The dialog shows, for each kind of message kept, which type takes it, so none is left out. Should a new kind still arrive later (new firmware), it is stored like a message on a topic without types until a type is set up for it. |
+| G1 | Device location | Decided | Both sources: a device type may name a message field as the location (the latest value is kept), and a location set by hand on the device overrides it; cleared, the one from the messages shows again. Text, at most 200 characters. |
+| G2 | Querying devices | Decided | Devices can be picked by status (online or offline, F5), device type and location; location matches any part of it, in any case. On the Devices page as a filter row, and as `GET /api/devices` parameters `status`, `mapping` and `location`. |
+| G3 | Device-list widget | Decided | A dashboard widget lists the devices a saved filter (G2) picks, with status, type, location and last seen. On a public dashboard, guests may see every device its type and location filter can pick, whatever its status filter, so a device does not appear and vanish as it goes offline. |
+| G4 | Live device widgets | Decided | Device widgets and the device list are not fed by the live stream, which carries topic readings; in live mode they reload every 30 seconds while the page is visible, so online and offline keep up. Line charts of devices are not reloaded, to avoid flicker. |
+| H1 | Device id from the topic | Decided | For messages that do not name their device, a device type may take the id from one level of the topic, counted from 1 (`sensors/A1B2C3D4E5F6/state`, level 2). A field and a level cannot both be the id; the level must exist in the filter and not lie under its `#`. A message whose topic has no such level names no device. For a new type, the dialog picks the level that looks most like an id when no field does. |
+| H2 | Filter for ids in the topic | Decided | When the id comes from a topic level, the dialog proposes that level as `+` in the filter (`hub/data/+`), unless the filter was edited by hand, and shows which seen topics the filter covers. |
+| H3 | Status-only device types | Decided | A device type may mark no measure and no label: it then tracks only its devices' status, last seen and message rate, for heartbeat-only devices whose messages hold nothing to chart. |

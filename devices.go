@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS devices (
 	first_seen INTEGER NOT NULL,
 	last_seen  INTEGER NOT NULL,
 	offline_after INTEGER,       -- seconds without a message before offline; NULL = the mapping's default (F5)
+	location   TEXT,              -- set by hand; overrides payload_location (G1)
+	payload_location TEXT,        -- latest value of the mapping's location field (G1)
 	UNIQUE (mapping, key)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -354,13 +356,17 @@ func decodeJSON(p []byte) (any, bool) {
 // is written under it ("data.imp[].category"). Fields outside the records
 // apply to every record of the message.
 type MapSpec struct {
-	Records      string   `json:"records"`  // "" = the whole payload is one record
-	Device       string   `json:"device"`   // "" = the MQTT topic is the device
+	Records string `json:"records"` // "" = the whole payload is one record
+	Device  string `json:"device"`  // "" = the MQTT topic is the device
+	// DeviceLevel takes the device id from a level of the topic instead,
+	// counted from 1: level 2 of a/b/c is b (H1). 0 = not used.
+	DeviceLevel  int      `json:"device_level,omitempty"`
 	Time         string   `json:"time"`     // "" = receipt time
 	Zone         string   `json:"zone"`     // for zone-less times; "" = UTC
 	Labels       []string `json:"labels"`   // text fields to group and filter by
 	Measures     []string `json:"measures"` // numeric fields
 	OfflineAfter int64    `json:"offline_after"`
+	Location     string   `json:"location"` // field giving the device's location (G1); "" = none
 	// When tells device types on one topic apart (F10): every condition
 	// must hold for a message to be this type. Empty: any message.
 	When []Condition `json:"when"`
@@ -424,7 +430,7 @@ func (m *Mapping) validate() error {
 		return badf("records must be a path ending in [], e.g. data.items[]")
 	}
 	all := append(append([]string{}, sp.Labels...), sp.Measures...)
-	for _, p := range []string{sp.Device, sp.Time} {
+	for _, p := range []string{sp.Device, sp.Time, sp.Location} {
 		if p != "" {
 			all = append(all, p)
 		}
@@ -466,8 +472,24 @@ func (m *Mapping) validate() error {
 	if sp.When == nil {
 		sp.When = []Condition{}
 	}
-	if len(sp.Measures) == 0 && len(sp.Labels) == 0 {
-		return badf("mark at least one field as a measure or a label")
+	// No measure or label is fine: the type then only tracks its devices'
+	// status and message rate (H3).
+	if sp.DeviceLevel != 0 {
+		if sp.Device != "" {
+			return badf("take the device id from a field or from a topic level, not both")
+		}
+		levels := strings.Split(m.Filter, "/")
+		if sp.DeviceLevel < 0 || sp.DeviceLevel > 32 {
+			return badf("device_level must be 1-32")
+		}
+		if sp.DeviceLevel > len(levels) && levels[len(levels)-1] != "#" {
+			return badf("the topic filter has only %d levels, so it has no level %d", len(levels), sp.DeviceLevel)
+		}
+		for _, l := range levels[:min(sp.DeviceLevel-1, len(levels))] {
+			if l == "#" {
+				return badf("device_level %d lies under the filter's #, where topics may be shorter", sp.DeviceLevel)
+			}
+		}
 	}
 	if len(sp.Labels) > 20 || len(sp.Measures) > 50 {
 		return badf("at most 20 labels and 50 measures")
@@ -515,6 +537,7 @@ type Event struct {
 	TS       int64
 	Labels   map[string]string
 	Measures map[string]float64
+	Location string // the location field's value, if the mapping has one (G1)
 	// Touch marks a message without records (a heartbeat): it only shows
 	// the device is alive, and is not stored as a record.
 	Touch bool
@@ -528,6 +551,14 @@ func (m *Mapping) Extract(topic string, payload []byte, recv int64) (out []Event
 		return nil, nil
 	}
 	sp := &m.Spec
+	defKey := topic // the device when no field names it
+	if sp.DeviceLevel > 0 {
+		lv := strings.Split(topic, "/")
+		if sp.DeviceLevel > len(lv) || lv[sp.DeviceLevel-1] == "" {
+			return nil, nil // the topic has no such level: no device to credit
+		}
+		defKey = lv[sp.DeviceLevel-1]
+	}
 	var records []any
 	prefix := ""
 	if sp.Records == "" {
@@ -550,7 +581,7 @@ func (m *Mapping) Extract(topic string, payload []byte, recv int64) (out []Event
 		if _, isObj := rec.(map[string]any); !isObj && prefix != "" {
 			continue
 		}
-		ev := Event{Mapping: m.ID, Device: topic, TS: recv, Labels: map[string]string{}, Measures: map[string]float64{}}
+		ev := Event{Mapping: m.ID, Device: defKey, TS: recv, Labels: map[string]string{}, Measures: map[string]float64{}}
 		if sp.Device != "" {
 			if v, ok := get(rec, sp.Device); ok {
 				if s := scalarString(v); s != "" {
@@ -565,6 +596,11 @@ func (m *Mapping) Extract(topic string, payload []byte, recv int64) (out []Event
 				} else {
 					ev.TS = ts
 				}
+			}
+		}
+		if sp.Location != "" {
+			if v, ok := get(rec, sp.Location); ok {
+				ev.Location = scalarString(v)
 			}
 		}
 		for _, p := range sp.Labels {
@@ -586,7 +622,7 @@ func (m *Mapping) Extract(topic string, payload []byte, recv int64) (out []Event
 	// No records, but the message names its device outside the records:
 	// the device is alive (F5).
 	if len(out) == 0 && (sp.Device == "" || prefix == "" || !strings.HasPrefix(sp.Device, prefix)) {
-		key := topic
+		key := defKey
 		if sp.Device != "" {
 			v, ok := lookup(doc, sp.Device)
 			if !ok {
@@ -596,7 +632,13 @@ func (m *Mapping) Extract(topic string, payload []byte, recv int64) (out []Event
 				return nil, tsErr
 			}
 		}
-		out = append(out, Event{Mapping: m.ID, Device: key, TS: recv, Touch: true})
+		ev := Event{Mapping: m.ID, Device: key, TS: recv, Touch: true}
+		if sp.Location != "" && (prefix == "" || !strings.HasPrefix(sp.Location, prefix)) {
+			if v, ok := lookup(doc, sp.Location); ok {
+				ev.Location = scalarString(v)
+			}
+		}
+		out = append(out, ev)
 	}
 	return out, tsErr
 }
@@ -861,14 +903,20 @@ type Device struct {
 	OfflineAfter int64         `json:"offline_after"`
 	OfflineOwn   bool          `json:"offline_after_own"` // set on the device itself
 	own          sql.NullInt64 // the device's own setting, as stored
-	Labels       []string      `json:"labels"`
-	Measures     []string      `json:"measures"`
+	// Location is the one set by hand, or else the latest value of the
+	// device type's location field (G1).
+	Location        string         `json:"location"`
+	LocationOwn     bool           `json:"location_own"`     // set by hand
+	LocationPayload string         `json:"location_payload"` // from the messages
+	ownLoc, payLoc  sql.NullString // as stored
+	Labels          []string       `json:"labels"`
+	Measures        []string       `json:"measures"`
 }
 
 var errNoDevice = errors.New("no such device")
 
 func (s *Store) Devices(ctx context.Context, only map[int64]bool) ([]Device, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen, d.offline_after,
+	rows, err := s.r.QueryContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen, d.offline_after, d.location, d.payload_location,
 		(SELECT count(*) FROM events e WHERE e.device=d.id AND e.ts>=?) FROM devices d ORDER BY d.name, d.id`,
 		time.Now().Add(-time.Hour).UnixMilli())
 	if err != nil {
@@ -880,7 +928,7 @@ func (s *Store) Devices(ctx context.Context, only map[int64]bool) ([]Device, err
 	for rows.Next() {
 		var d Device
 		var n int64
-		if err := rows.Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &d.own, &n); err != nil {
+		if err := rows.Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &d.own, &d.ownLoc, &d.payLoc, &n); err != nil {
 			return nil, err
 		}
 		if only != nil && !only[d.ID] {
@@ -895,6 +943,11 @@ func (s *Store) Devices(ctx context.Context, only map[int64]bool) ([]Device, err
 
 func (s *Store) fillDevice(d *Device, now int64) {
 	d.Labels, d.Measures = []string{}, []string{}
+	d.LocationPayload = d.payLoc.String
+	d.Location, d.LocationOwn = d.LocationPayload, false
+	if d.ownLoc.Valid && d.ownLoc.String != "" {
+		d.Location, d.LocationOwn = d.ownLoc.String, true
+	}
 	defer func() {
 		if d.own.Valid && d.own.Int64 > 0 {
 			d.OfflineAfter, d.OfflineOwn = d.own.Int64, true
@@ -919,9 +972,9 @@ func (s *Store) fillDevice(d *Device, now int64) {
 func (s *Store) Device(ctx context.Context, id int64) (Device, error) {
 	var d Device
 	var n int64
-	err := s.r.QueryRowContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen, d.offline_after,
+	err := s.r.QueryRowContext(ctx, `SELECT d.id, d.mapping, d.key, d.name, d.first_seen, d.last_seen, d.offline_after, d.location, d.payload_location,
 		(SELECT count(*) FROM events e WHERE e.device=d.id AND e.ts>=?) FROM devices d WHERE d.id=?`,
-		time.Now().Add(-time.Hour).UnixMilli(), id).Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &d.own, &n)
+		time.Now().Add(-time.Hour).UnixMilli(), id).Scan(&d.ID, &d.Mapping, &d.Key, &d.Name, &d.FirstSeen, &d.LastSeen, &d.own, &d.ownLoc, &d.payLoc, &n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return d, errNoDevice
 	}
@@ -975,10 +1028,33 @@ func (s *Store) migrateDevices() error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !have["offline_after"] {
-		if _, err := s.w.Exec(`ALTER TABLE devices ADD COLUMN offline_after INTEGER`); err != nil {
-			return err
+	for _, c := range []string{"offline_after INTEGER", "location TEXT", "payload_location TEXT"} {
+		if !have[strings.Fields(c)[0]] {
+			if _, err := s.w.Exec(`ALTER TABLE devices ADD COLUMN ` + c); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+// SetDeviceLocation sets a device's location by hand (G1); "" clears it, so
+// the location from its messages shows again.
+func (s *Store) SetDeviceLocation(id int64, loc string) error {
+	loc = strings.TrimSpace(loc)
+	if len(loc) > 200 {
+		return badf("location must be at most 200 characters")
+	}
+	var v any
+	if loc != "" {
+		v = loc
+	}
+	res, err := s.w.Exec(`UPDATE devices SET location=? WHERE id=?`, v, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNoDevice
 	}
 	return nil
 }
@@ -1030,6 +1106,11 @@ func (s *Store) writeEvents(tx *sql.Tx, evs []Event) (newDevices map[string]int6
 	defer ins.Close()
 	newDevices = map[string]int64{}
 	last := map[int64]int64{}
+	type locAt struct {
+		ts  int64
+		loc string
+	}
+	locs := map[int64]locAt{} // newest location per device in this batch (G1)
 	for _, ev := range evs {
 		id, created, err := s.deviceID(tx, ev.Mapping, ev.Device, ev.TS)
 		if err != nil {
@@ -1037,6 +1118,11 @@ func (s *Store) writeEvents(tx *sql.Tx, evs []Event) (newDevices map[string]int6
 		}
 		if created {
 			newDevices[strconv.FormatInt(ev.Mapping, 10)+"\x00"+ev.Device] = id
+		}
+		if ev.Location != "" {
+			if l, ok := locs[id]; !ok || ev.TS >= l.ts {
+				locs[id] = locAt{ev.TS, ev.Location}
+			}
 		}
 		if ev.Touch {
 			if ev.TS > last[id] {
@@ -1060,6 +1146,11 @@ func (s *Store) writeEvents(tx *sql.Tx, evs []Event) (newDevices map[string]int6
 	}
 	for id, ts := range last {
 		if _, err := tx.Exec(`UPDATE devices SET last_seen=max(last_seen, ?), first_seen=min(first_seen, ?) WHERE id=?`, ts, ts, id); err != nil {
+			return nil, err
+		}
+	}
+	for id, l := range locs {
+		if _, err := tx.Exec(`UPDATE devices SET payload_location=? WHERE id=?`, l.loc, id); err != nil {
 			return nil, err
 		}
 	}
@@ -1411,4 +1502,37 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) (EventResult, err
 		return a.Group < b.Group
 	})
 	return res, nil
+}
+
+// ---------------------------------------------------------------- device query (G2)
+
+// DeviceFilter picks devices by status, device type and location (G2).
+type DeviceFilter struct {
+	Status   string `json:"status,omitempty"`   // "", "online" or "offline"
+	Mapping  int64  `json:"mapping,omitempty"`  // device type; 0 = any
+	Location string `json:"location,omitempty"` // part of the location, any case; "" = any
+}
+
+func (f DeviceFilter) validate() error {
+	if f.Status != "" && f.Status != "online" && f.Status != "offline" {
+		return badf("status must be online or offline")
+	}
+	if len(f.Location) > 200 {
+		return badf("location filter too long")
+	}
+	return nil
+}
+
+// Match reports whether d passes the filter.
+func (f DeviceFilter) Match(d *Device) bool {
+	return f.MatchPlace(d) && (f.Status == "" || d.Online == (f.Status == "online"))
+}
+
+// MatchPlace is Match without the status: which devices a filter can ever
+// show, so what a device-list widget on a public dashboard lets guests see.
+func (f DeviceFilter) MatchPlace(d *Device) bool {
+	if f.Mapping != 0 && d.Mapping != f.Mapping {
+		return false
+	}
+	return f.Location == "" || strings.Contains(strings.ToLower(d.Location), strings.ToLower(strings.TrimSpace(f.Location)))
 }

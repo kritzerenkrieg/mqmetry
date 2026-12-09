@@ -133,6 +133,9 @@ table.list td.num, table.list th.num { text-align: right; }
 /* On dashboards packRows (app.js) sets each card's span. */
 .grid .card.wide { grid-column: span 2; }
 @media (max-width: 900px) { .grid .card.wide { grid-column: auto; } }
+.dev-filter { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 8px; }
+.dev-filter input { min-width: 12em; }
+#devf-add { margin-left: auto; }
 .status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
 .status .icon { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; color: #fff; font-size: 12px; line-height: 1; }
 .status.good .icon { background: #0aac23; }
@@ -154,7 +157,9 @@ dialog.wide { width: min(1150px, 96vw); max-height: 92vh; }
 .map-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 16px; }
 @media (max-width: 900px) { .map-cols { grid-template-columns: 1fr; } }
 .map-cols h3 { font-size: 14px; margin: 6px 0; }
-.map-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+.map-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 10px; }
+.map-grid input, .map-grid select { width: 100%; min-width: 0; box-sizing: border-box; }
+#map-cover { display: block; overflow-wrap: anywhere; }
 .tree { max-height: 55vh; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 4px; font-size: 13px; }
 .tree .row { display: flex; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 4px; }
 .tree .row:hover { background: var(--surface-0); }

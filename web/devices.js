@@ -98,7 +98,7 @@ function rangeWords() {
 // opts: {idx, editable} on dashboards; {adder: true} on the device page.
 function makeWidget(spec, container, opts) {
   const card = document.createElement("section");
-  card.className = "card" + (spec.type === "table" || (!spec.type && spec.device) ? " wide" : "");
+  card.className = "card" + (spec.type === "table" || spec.type === "devices" || (!spec.type && spec.device) ? " wide" : "");
   const head = document.createElement("div");
   head.className = "card-head";
   const title = document.createElement("input");
@@ -169,6 +169,29 @@ async function singleValue(spec, from, to) {
 }
 
 const WIDGETS = {
+  // A list of the devices a filter picks (G3), live like the Devices page.
+  async devices(rt) {
+    const f = rt.spec;
+    const qs = new URLSearchParams();
+    if (f.status) qs.set("status", f.status);
+    if (f.mapping) qs.set("mapping", f.mapping);
+    if (f.location) qs.set("location", f.location);
+    const ds = await api("GET", "devices" + (qs.size ? "?" + qs : ""));
+    return () => {
+      const wrap = document.createElement("div");
+      wrap.className = "tablewrap";
+      const tbl = document.createElement("table");
+      tbl.className = "data list";
+      deviceTable(tbl, ds, false);
+      wrap.append(tbl);
+      rt.body.replaceChildren(wrap);
+      const off = ds.filter((d) => !d.online).length;
+      rt.note.textContent = ds.length
+        ? ds.length + " device" + (ds.length === 1 ? "" : "s") + (f.status ? "" : " · " + off + " offline") + (devFilterWords(f) ? " · " + devFilterWords(f, new Map(ds.map((d) => [d.mapping, d.mapping_name]))) : "")
+        : "No device matches " + (devFilterWords(f) || "this list") + " right now.";
+    };
+  },
+
   async stat(rt, from, to) {
     const v = await singleValue(rt.spec, from, to);
     return () => {
@@ -249,7 +272,9 @@ const WIDGETS = {
         tbl.append(tr);
       }
       const wrap = document.createElement("div");
-      wrap.className = "tablewrap tall";
+      // Tall on a device page; on a dashboard as tall as a chart, so it
+      // does not stretch the cards beside it.
+      wrap.className = rt.card.closest("#device-widgets") ? "tablewrap tall" : "tablewrap";
       wrap.append(tbl);
       rt.body.replaceChildren(wrap);
       rt.note.textContent = rows.length ? "newest " + rows.length + " records · " + rangeWords() : "No records in this range.";
@@ -375,28 +400,26 @@ function addToDashboard(spec) {
 
 // ---------------------------------------------------------------- device list (F5)
 
-async function openDevices() {
-  showView("devices");
-  destroyCharts();
-  const tbl = $("device-table");
+// devFilter is the Devices page's query (G2); a "devices" widget stores the
+// same three fields.
+const devFilter = { status: "", mapping: "", location: "" };
+let devList = [];
+
+// devMatch is DeviceFilter.Match on the client.
+function devMatch(f, d) {
+  return (!f.status || d.online === (f.status === "online")) &&
+    (!+f.mapping || d.mapping === +f.mapping) &&
+    (!f.location || (d.location || "").toLowerCase().includes(f.location.trim().toLowerCase()));
+}
+
+// deviceTable fills tbl with one clickable row per device.
+function deviceTable(tbl, devices, withRate) {
   tbl.replaceChildren();
-  let devices = [];
-  try {
-    devices = await api("GET", "devices");
-  } catch (e) {
-    $("device-empty").hidden = false;
-    $("device-empty").textContent = "Could not load devices: " + e.message;
-    return;
-  }
-  $("device-empty").hidden = devices.length > 0;
-  $("device-empty").textContent = isUser()
-    ? "No devices yet. Configure one of the payloads as a device."
-    : "No public devices." + (state.me.auth ? " Log in to see more." : "");
-  if (devices.length) {
-    const hr = document.createElement("tr");
-    hr.append(text("th", "Device"), text("th", "Status"), text("th", "Type"), text("th", "Last seen"), text("th", "Records/min", "num"));
-    tbl.append(hr);
-  }
+  if (!devices.length) return;
+  const hr = document.createElement("tr");
+  hr.append(text("th", "Device"), text("th", "Status"), text("th", "Type"), text("th", "Location"), text("th", "Last seen"));
+  if (withRate) hr.append(text("th", "Records/min", "num"));
+  tbl.append(hr);
   for (const d of devices) {
     state.devInfo.set(d.id, d);
     const tr = document.createElement("tr");
@@ -409,11 +432,83 @@ async function openDevices() {
     st.append(d.online ? statusEl("good", "Online") : statusEl("critical", "Offline"));
     const name = text("td", d.name);
     if (d.name !== d.key) name.title = d.key;
-    tr.append(name, st, text("td", d.mapping_name), text("td", fmtAge(d.last_seen) + " ago"), text("td", fmtRate(d.per_minute), "num"));
+    const loc = text("td", d.location || "–");
+    if (d.location) loc.title = d.location_own ? "set by hand" : "from the device's messages";
+    tr.append(name, st, text("td", d.mapping_name), loc, text("td", fmtAge(d.last_seen) + " ago"));
+    if (withRate) tr.append(text("td", fmtRate(d.per_minute), "num"));
     tbl.append(tr);
   }
+}
+
+function devFilterWords(f, types) {
+  const w = [];
+  if (f.status) w.push(f.status);
+  if (+f.mapping) w.push((types && types.get(+f.mapping)) || "type " + f.mapping);
+  if (f.location) w.push("location “" + f.location + "”");
+  return w.join(" · ");
+}
+
+function renderDeviceList() {
+  const shown = devList.filter((d) => devMatch(devFilter, d));
+  deviceTable($("device-table"), shown, true);
+  const off = shown.filter((d) => !d.online).length;
+  $("devf-count").textContent = devList.length
+    ? (shown.length === devList.length ? shown.length + " devices" : shown.length + " of " + devList.length + " devices") + (off ? " · " + off + " offline" : "")
+    : "";
+  if (devList.length && !shown.length) {
+    $("device-empty").hidden = false;
+    $("device-empty").textContent = "No device matches these filters.";
+  }
+}
+
+async function openDevices() {
+  showView("devices");
+  destroyCharts();
+  $("device-table").replaceChildren();
+  try {
+    devList = await api("GET", "devices");
+  } catch (e) {
+    $("device-empty").hidden = false;
+    $("device-empty").textContent = "Could not load devices: " + e.message;
+    return;
+  }
+  $("device-empty").hidden = devList.length > 0;
+  $("device-empty").textContent = isUser()
+    ? "No devices yet. Configure one of the payloads as a device."
+    : "No public devices." + (state.me.auth ? " Log in to see more." : "");
+  $("devf-add").hidden = !isUser();
+  const types = new Map(devList.map((d) => [d.mapping, d.mapping_name]));
+  const tsel = $("devf-type");
+  tsel.replaceChildren(new Option("Any type", ""), ...[...types].sort((a, b) => a[1].localeCompare(b[1])).map(([id, n]) => new Option(n, String(id))));
+  tsel.value = types.has(+devFilter.mapping) ? devFilter.mapping : "";
+  devFilter.mapping = tsel.value;
+  $("devf-status").value = devFilter.status;
+  $("devf-location").value = devFilter.location;
+  const locs = [...new Set(devList.map((d) => d.location).filter(Boolean))].sort();
+  $("devf-locations").replaceChildren(...locs.map((l) => new Option(l)));
+  renderDeviceList();
   if (isUser()) renderPayloads();
 }
+
+for (const [id, key, ev] of [["devf-status", "status", "change"], ["devf-type", "mapping", "change"], ["devf-location", "location", "input"]]) {
+  $(id).addEventListener(ev, () => {
+    devFilter[key] = $(id).value;
+    $("device-empty").hidden = devList.length > 0;
+    renderDeviceList();
+  });
+}
+
+$("devf-add").addEventListener("click", () => {
+  const types = new Map(devList.map((d) => [d.mapping, d.mapping_name]));
+  const spec = { type: "devices", topics: [], title: "Devices" + (devFilterWords(devFilter, types) ? ": " + devFilterWords(devFilter, types) : "") };
+  if (devFilter.status) spec.status = devFilter.status;
+  if (+devFilter.mapping) spec.mapping = +devFilter.mapping;
+  if (devFilter.location.trim()) spec.location = devFilter.location.trim();
+  if (!state.dash) state.dash = blankDash();
+  state.dash.charts.push(spec);
+  markDirty();
+  $("devf-count").textContent = "Added to " + (state.dash.name ? "“" + state.dash.name + "”" : "the open dashboard") + ". Open Dashboards and press Save to keep it.";
+});
 
 async function renderPayloads() {
   const tbl = $("payload-table");
@@ -489,6 +584,13 @@ function renderDevicePage() {
   $("device-offline").readOnly = !isUser();
   $("device-offline-reset").hidden = !d.offline_after_own || !isUser();
   $("device-offline").title = d.offline_after_own ? "set on this device" : "the device type's default";
+  const loc = $("device-location");
+  loc.value = d.location || "";
+  loc.readOnly = !isUser();
+  loc.placeholder = isUser() ? (d.location_payload ? "" : "none") : "–";
+  loc.title = d.location_own ? "set by hand" + (d.location_payload ? "; the messages say " + d.location_payload : "")
+    : d.location ? "from the device's messages" : "set one here, or give the device type a location field";
+  $("device-location-reset").hidden = !d.location_own || !isUser();
   $("device-meta").textContent = "type " + d.mapping_name + " · id " + d.key + " · seen since " + fmtTime(d.first_seen) + " · " + fmtRate(d.per_minute) + " records/min";
   $("device-msg").textContent = "";
   const box = $("device-widgets");
@@ -523,8 +625,43 @@ $("device-mapping").addEventListener("click", async () => {
 
 // ---------------------------------------------------------------- mapping dialog (F1, F4, F8)
 
-const ROLE_NAMES = { ignore: "ignore", measure: "measure", label: "label", device: "device id", time: "time" };
-const map = { topic: "", mapping: null, sample: null, example: 0, when: [], records: "", roles: new Map(), leaves: [], arrays: [], timer: 0 };
+const ROLE_NAMES = { ignore: "ignore", measure: "measure", label: "label", device: "device id", time: "time", location: "location" };
+const SINGLE_ROLES = ["device", "time", "location"]; // at most one field each
+const map = { topic: "", mapping: null, sample: null, example: 0, when: [], records: "", roles: new Map(), leaves: [], arrays: [], timer: 0,
+  level: 0, filterAuto: true, seen: [] };
+
+// levelFilter is topic with its level n (from 1) made a wildcard (H2).
+function levelFilter(topic, n) {
+  return topic.split("/").map((l, i) => (i === n - 1 ? "+" : l)).join("/");
+}
+
+// guessLevel picks the topic level that looks like a device id: the one
+// with the longest run of hex characters, at least 6 and with a digit (H1).
+function guessLevel(topic) {
+  let best = 0, bestLen = 5;
+  topic.split("/").forEach((l, i) => {
+    for (const run of l.match(/[0-9A-Fa-f:]{6,}/g) || []) {
+      if (/\d/.test(run) && run.length > bestLen) { best = i + 1; bestLen = run.length; }
+    }
+  });
+  return best;
+}
+
+function renderLevel() {
+  const sel = $("map-level");
+  const lv = map.topic.split("/");
+  sel.replaceChildren(new Option("no: a field, or the whole topic", "0"),
+    ...lv.map((l, i) => new Option("level " + (i + 1) + ": " + (l || "(empty)"), String(i + 1))));
+  if (map.level > lv.length) sel.append(new Option("level " + map.level, String(map.level)));
+  sel.value = String(map.level);
+}
+
+function renderCover() {
+  const f = $("map-filter").value.trim();
+  const hits = map.seen.filter((t) => topicMatchesFilter(f, t));
+  $("map-cover").textContent = !f ? "" : hits.length === 1 ? "covers 1 topic seen" :
+    "covers " + hits.length + " topics seen" + (hits.length ? ": " + hits.slice(0, 3).join(", ") + (hits.length > 3 ? ", …" : "") : "");
+}
 
 function exampleDoc(ex) {
   return ex && ex.json !== undefined && typeof ex.json === "object" && ex.json !== null ? ex.json : null;
@@ -595,7 +732,7 @@ function suggest() {
   const { leaves, arrays } = map;
   map.records = arrays.length ? arrays[0].path : "";
   map.roles = new Map();
-  let haveTime = false, haveDevice = false;
+  let haveTime = false, haveDevice = false, haveLoc = false;
   for (const l of leaves) {
     if (l.kind !== "leaf" || l.bad) continue;
     if (l.inArray && l.inArray !== map.records) continue;
@@ -604,6 +741,7 @@ function suggest() {
     let role;
     if (!haveTime && /^(ts|time|timestamp|datetime|date|created_at)$/.test(k)) { role = "time"; haveTime = true; }
     else if (!haveDevice && !inRec && /^(id|device|device_id|deviceid|serial|mac|uid|name)$/.test(k) && !isNum(l.value)) { role = "device"; haveDevice = true; }
+    else if (!haveLoc && /^(location|site|room|zone|area|place|building|floor)$/.test(k) && typeof l.value === "string") { role = "location"; haveLoc = true; }
     else if (inRec && k === "id") role = "ignore";
     else if (typeof l.value === "boolean") role = "label";
     else if (isNum(l.value)) role = inRec || !map.records ? "measure" : "ignore";
@@ -611,26 +749,30 @@ function suggest() {
     else role = "ignore";
     map.roles.set(l.path, role);
   }
+  map.level = haveDevice ? 0 : guessLevel(map.topic);
 }
 
 function fromMapping(m) {
   map.when = (m.spec.when || []).map((c) => ({ ...c }));
   map.records = m.spec.records || "";
+  map.level = m.spec.device_level || 0;
   map.roles = new Map();
   if (m.spec.device) map.roles.set(m.spec.device, "device");
   if (m.spec.time) map.roles.set(m.spec.time, "time");
+  if (m.spec.location) map.roles.set(m.spec.location, "location");
   for (const p of m.spec.labels || []) map.roles.set(p, "label");
   for (const p of m.spec.measures || []) map.roles.set(p, "measure");
 }
 
 function specFromRoles() {
-  const spec = { records: map.records, device: "", time: "", labels: [], measures: [], zone: $("map-zone").value.trim(), offline_after: +$("map-offline").value || 300,
+  const spec = { records: map.records, device: "", device_level: map.level, time: "", location: "", labels: [], measures: [], zone: $("map-zone").value.trim(), offline_after: +$("map-offline").value || 300,
     when: map.when.filter((c) => c.path) };
   for (const [p, role] of map.roles) {
     const l = map.leaves.find((x) => x.path === p);
     if (l && l.inArray && l.inArray !== map.records) continue; // in a list that is not the records list
-    if (role === "device") spec.device = p;
+    if (role === "device") { if (!map.level) spec.device = p; }
     else if (role === "time") spec.time = p;
+    else if (role === "location") spec.location = p;
     else if (role === "label") spec.labels.push(p);
     else if (role === "measure") spec.measures.push(p);
   }
@@ -709,9 +851,10 @@ function renderTree() {
       if (off) r.title = "inside a list that is not the records list";
       sel.addEventListener("change", () => {
         const role = sel.value;
-        if (role === "device" || role === "time") {
+        if (SINGLE_ROLES.includes(role)) {
           for (const [p, x] of map.roles) if (x === role) map.roles.set(p, "ignore");
         }
+        if (role === "device" && map.level) { map.level = 0; renderLevel(); } // a field names the device now
         map.roles.set(it.path, role);
         renderTree();
         schedulePreview();
@@ -823,13 +966,18 @@ async function openMapping(topic, mapping) {
   renderWhen();
   const editable = canEditMapping(mapping);
   $("map-name").value = mapping ? mapping.name : (topic.split("/").filter(Boolean).slice(0, 1)[0] || topic);
-  $("map-filter").value = mapping ? mapping.filter : topic;
+  map.filterAuto = !mapping;
+  $("map-filter").value = mapping ? mapping.filter : map.level ? levelFilter(topic, map.level) : topic;
+  try { map.seen = (await api("GET", "samples")).map((x) => x.topic); } catch { map.seen = []; }
+  renderLevel();
+  renderCover();
   $("map-zone").value = mapping ? mapping.spec.zone : (Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
   $("map-offline").value = mapping ? mapping.spec.offline_after : 300;
   $("map-delete").hidden = !mapping || !editable;
   $("map-oldseries").hidden = !mapping || !editable;
   $("map-save").hidden = !editable;
   for (const id of ["map-name", "map-filter", "map-zone", "map-offline"]) $(id).readOnly = !editable;
+  $("map-level").disabled = !editable;
   if (!editable) $("map-err").textContent = "Only " + (mapping.owner || "its creator") + " or an admin can change this device type.";
   renderTree();
   if (!editable) $("map-tree").querySelectorAll("select, input").forEach((el) => (el.disabled = true));
@@ -838,6 +986,19 @@ async function openMapping(topic, mapping) {
 }
 
 for (const id of ["map-filter", "map-zone", "map-offline"]) $(id).addEventListener("input", schedulePreview);
+$("map-filter").addEventListener("input", () => { map.filterAuto = false; renderCover(); });
+$("map-level").addEventListener("change", () => {
+  map.level = +$("map-level").value;
+  if (map.level) {
+    for (const [p, x] of map.roles) if (x === "device") map.roles.set(p, "ignore"); // the topic names the device now
+    if (map.filterAuto) $("map-filter").value = levelFilter(map.topic, map.level);
+  } else if (map.filterAuto) {
+    $("map-filter").value = map.topic;
+  }
+  renderCover();
+  renderTree();
+  schedulePreview();
+});
 $("map-cancel").addEventListener("click", () => $("map-dlg").close());
 
 $("map-form").addEventListener("submit", async (ev) => {
@@ -902,6 +1063,33 @@ function widgetControls(spec) {
     s.addEventListener("change", () => { onChange(s.value); markDirty(); renderCharts(); });
     return s;
   };
+  if (spec.type === "devices") {
+    // Filters of a device list (G3): status, device type, location.
+    const done = () => { markDirty(); renderCharts(); };
+    const st = document.createElement("select");
+    st.setAttribute("aria-label", "Status");
+    for (const [v, n] of [["", "any status"], ["online", "online"], ["offline", "offline"]]) st.append(new Option(n, v));
+    st.value = spec.status || "";
+    st.addEventListener("change", () => { if (st.value) spec.status = st.value; else delete spec.status; done(); });
+    const ty = document.createElement("select");
+    ty.setAttribute("aria-label", "Device type");
+    ty.append(new Option("any type", ""));
+    if (spec.mapping) ty.append(new Option("type " + spec.mapping, String(spec.mapping)));
+    ty.value = spec.mapping ? String(spec.mapping) : "";
+    api("GET", "mappings").then((ms) => {
+      ty.replaceChildren(new Option("any type", ""), ...ms.map((m) => new Option(m.name, String(m.id))));
+      ty.value = spec.mapping ? String(spec.mapping) : "";
+    }).catch(() => {});
+    ty.addEventListener("change", () => { if (+ty.value) spec.mapping = +ty.value; else delete spec.mapping; done(); });
+    const loc = document.createElement("input");
+    loc.placeholder = "location contains…";
+    loc.setAttribute("aria-label", "Location contains");
+    loc.maxLength = 200;
+    loc.value = spec.location || "";
+    loc.addEventListener("change", () => { if (loc.value.trim()) spec.location = loc.value.trim(); else delete spec.location; done(); });
+    row.append(text("span", "Show", "muted small"), st, ty, loc);
+    return row;
+  }
   const single = !spec.device && spec.topics && spec.topics.length === 1 && !/[+#]/.test(spec.topics[0]);
   const types = spec.device
     ? [["", "line"], ["stat", "stat tile"], ["gauge", "gauge"], ["bar", "bars by label"], ["table", "records table"], ["status", "status"]]
@@ -1046,6 +1234,21 @@ $("device-offline").addEventListener("change", () => {
 });
 $("device-offline-reset").addEventListener("click", () => saveOffline(null));
 
+async function saveLocation(value) {
+  const d = state.device;
+  try {
+    Object.assign(d, await api("PUT", "devices/" + d.id, { location: value }));
+    state.devInfo.set(d.id, d);
+    renderDevicePage();
+    $("device-msg").textContent = value ? "location saved" : d.location ? "location back to the one from the messages" : "location cleared";
+  } catch (e) {
+    $("device-msg").textContent = "not saved: " + e.message;
+    $("device-location").value = d.location || "";
+  }
+}
+$("device-location").addEventListener("change", () => saveLocation($("device-location").value.trim() || null));
+$("device-location-reset").addEventListener("click", () => saveLocation(null));
+
 // MQTT filter match, as on the server.
 function topicMatchesFilter(filter, topic) {
   const f = filter.split("/"), t = topic.split("/");
@@ -1055,3 +1258,22 @@ function topicMatchesFilter(filter, topic) {
   }
   return f.length === t.length;
 }
+
+// Device widgets and the device list are not fed by the live stream, which
+// carries topic readings only: in live mode, reload them every 30 seconds
+// so status (online/offline) keeps up (F5, G3). Line charts of devices are
+// left alone, as redrawing them would flicker.
+setInterval(async () => {
+  if (state.range.mode !== "live" || document.hidden) return;
+  if (state.view === "devices") {
+    try {
+      devList = await api("GET", "devices");
+      renderDeviceList();
+    } catch {}
+    return;
+  }
+  const [from, to] = windowNow();
+  for (const rt of state.charts) {
+    if (rt.refresh && rt.spec.type) rt.refresh(from, to);
+  }
+}, 30000);

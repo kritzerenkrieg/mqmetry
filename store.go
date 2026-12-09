@@ -47,11 +47,12 @@ type TopicInfo struct {
 type Store struct {
 	w, r *sql.DB
 
-	mu            sync.RWMutex
-	topics        map[string]*TopicInfo
-	public        []string       // topics and filters on public dashboards (C12)
-	publicDevices map[int64]bool // devices with widgets on public dashboards
-	tiers         []Tier         // rollup tiers, finest first (ApplyTiers)
+	mu               sync.RWMutex
+	topics           map[string]*TopicInfo
+	public           []string       // topics and filters on public dashboards (C12)
+	publicDevices    map[int64]bool // devices with widgets on public dashboards
+	publicDevFilters []DeviceFilter // filters of device-list widgets on public dashboards (G3)
+	tiers            []Tier         // rollup tiers, finest first (ApplyTiers)
 
 	mappings []*Mapping // device mappings by id (F1)
 	samples  sampleBook // newest payload per topic (F3)
